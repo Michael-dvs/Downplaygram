@@ -207,7 +207,7 @@ function renderFeedPopupOptions(
   btnAll.innerHTML = `
     <div style="display: flex; align-items: center; gap: 10px; width: 100%; color: var(--dpg-text-primary, #F5EBDD); font-family: ${SYSTEM_FONT_FAMILY};">
       ${iconDownload(18, 'currentColor')}
-      <span style="font-size: 13px; font-weight: 500; line-height: 1.2;">Unduh semua media (via link)</span>
+      <span style="font-size: 13px; font-weight: 500; line-height: 1.2;">Unduh semua media</span>
     </div>
   `;
   btnAll.onmouseenter = () => {
