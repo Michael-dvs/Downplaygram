@@ -350,9 +350,9 @@ describe('Phase 4 - Analytics Engine (Pure Calculations)', () => {
 
       const result = computeStoryAnalytics(snapshot, richFollowerCache);
       expect(result.tabs.unviewed.length).toBe(1);
-      expect(result.tabs.unviewed[0].username).toBe('unviewed_friend');
-      expect(result.tabs.unviewed[0].fullName).toBe('Friend Two');
-      expect(result.tabs.unviewed[0].avatarUrl).toBe('https://instagram.fcgk.fbcdn.net/p.jpg');
+      expect(result.tabs.unviewed[0]?.username).toBe('unviewed_friend');
+      expect(result.tabs.unviewed[0]?.fullName).toBe('Friend Two');
+      expect(result.tabs.unviewed[0]?.avatarUrl).toBe('https://instagram.fcgk.fbcdn.net/p.jpg');
     });
   });
 
