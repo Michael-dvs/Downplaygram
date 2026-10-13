@@ -19,9 +19,18 @@ const MS_1H = 60 * 60 * 1000;
 const MS_6H = 6 * 60 * 60 * 1000;
 const MS_12H = 12 * 60 * 60 * 1000;
 
+export interface FollowerUser {
+  pk: string;
+  username: string;
+  fullName: string | null;
+  avatarUrl: string | null;
+}
+
 export interface FollowerCache {
   ids: Set<string>;
+  users?: Map<string, FollowerUser>;
   syncedAt: number;
+  totalCount?: number;
 }
 
 // Simple memoization cache by mediaId + snapshot length + capturedAt
@@ -42,7 +51,8 @@ export function computeStoryAnalytics(
 
   // Memoization check
   const prevTotalsKey = previousSlideTotals ? previousSlideTotals.join(',') : 'none';
-  const memoKey = `${snapshot.mediaId}_${loadedCount}_${reportedTotal ?? 'null'}_${snapshot.capturedAt}_${meta?.takenAt ?? 'null'}_${prevTotalsKey}`;
+  const fcKey = followerCache ? `${followerCache.syncedAt}_${followerCache.ids.size}` : 'none';
+  const memoKey = `${snapshot.mediaId}_${loadedCount}_${reportedTotal ?? 'null'}_${snapshot.capturedAt}_${meta?.takenAt ?? 'null'}_${prevTotalsKey}_${fcKey}`;
   const cached = memoCache.get(snapshot.mediaId);
   if (cached && cached.key === memoKey) {
     return cached.result;
@@ -65,17 +75,21 @@ export function computeStoryAnalytics(
   };
 
   // 3. Non-Followers
-  // loaded viewers where followedBy === false (strict; null excluded)
-  // Percentage denominator = loaded viewers with known followedBy
+  // Check payload followedBy, and if null/unknown, cross-reference followerCache baseline
   let knownFollowedCount = 0;
   const nonFollowersList: StoryViewer[] = [];
   const likersList: StoryViewer[] = [];
 
   for (const v of viewers) {
-    if (v.followedBy !== null) {
+    let isFollower = v.followedBy;
+    if (isFollower === null && followerCache && followerCache.ids.size > 0) {
+      isFollower = followerCache.ids.has(v.id);
+    }
+
+    if (isFollower !== null) {
       knownFollowedCount++;
-      if (v.followedBy === false) {
-        nonFollowersList.push(v);
+      if (isFollower === false) {
+        nonFollowersList.push({ ...v, followedBy: false });
       }
     }
     if (v.hasLiked === true) {
@@ -166,22 +180,39 @@ export function computeStoryAnalytics(
   }
 
   // 7. Unviewed Followers ("Belum")
-  // Only computed when followerCache is present and fresh AND coverage is 100%
+  // Computed whenever followerCache is present and non-empty
   const unviewedList: StoryViewer[] = [];
-  if (followerCache && followerCache.ids.size > 0 && coverage >= 1) {
+  if (followerCache && followerCache.ids.size > 0) {
     const viewerIdSet = new Set(viewers.map((v) => v.id));
-    for (const fid of followerCache.ids) {
-      if (!viewerIdSet.has(fid)) {
-        unviewedList.push({
-          id: fid,
-          username: `user_${fid}`,
-          fullName: null,
-          avatarUrl: null,
-          isVerified: null,
-          followedBy: true,
-          hasLiked: false,
-          viewedAt: null,
-        });
+    if (followerCache.users) {
+      for (const [pk, user] of followerCache.users) {
+        if (!viewerIdSet.has(pk)) {
+          unviewedList.push({
+            id: pk,
+            username: user.username,
+            fullName: user.fullName,
+            avatarUrl: user.avatarUrl,
+            isVerified: null,
+            followedBy: true,
+            hasLiked: false,
+            viewedAt: null,
+          });
+        }
+      }
+    } else {
+      for (const fid of followerCache.ids) {
+        if (!viewerIdSet.has(fid)) {
+          unviewedList.push({
+            id: fid,
+            username: `user_${fid}`,
+            fullName: null,
+            avatarUrl: null,
+            isVerified: null,
+            followedBy: true,
+            hasLiked: false,
+            viewedAt: null,
+          });
+        }
       }
     }
   }

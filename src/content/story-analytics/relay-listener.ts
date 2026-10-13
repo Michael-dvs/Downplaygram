@@ -49,6 +49,7 @@ export function setupStoryRelayListener(): () => void {
 
       const sidebar = getStorySidebar();
       if (sidebar) {
+        sidebar.setSnapshot(snapshot);
         // Since viewer list was captured, this user is confirmed owner
         const reelMeta = capturedReelMetas.get(snapshot.mediaId);
         sidebar.updateStoryMeta({
@@ -60,7 +61,8 @@ export function setupStoryRelayListener(): () => void {
         });
 
         // Compute analytics result and update sidebar UI
-        const analytics = computeStoryAnalytics(snapshot, null, reelMeta ? {
+        const followerCache = sidebar.getFollowerCache();
+        const analytics = computeStoryAnalytics(snapshot, followerCache, reelMeta ? {
           accountId,
           mediaId: snapshot.mediaId,
           takenAt: reelMeta.takenAt,

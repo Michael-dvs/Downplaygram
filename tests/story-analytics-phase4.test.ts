@@ -301,13 +301,58 @@ describe('Phase 4 - Analytics Engine (Pure Calculations)', () => {
       expect(resultFull.tabs.unviewed.length).toBe(2);
       expect(resultFull.tabs.unviewed.map((v) => v.id)).toEqual(['f3', 'f4']);
 
-      // Partial coverage (< 1) must NEVER present unviewed list as definitive
+      // Unviewed followers calculated against loaded viewers
       const snapshotPartial: ViewerSnapshot = {
         ...snapshotFull,
         totalReported: 10,
       };
       const resultPartial = computeStoryAnalytics(snapshotPartial, followerCache, baseMeta);
-      expect(resultPartial.tabs.unviewed.length).toBe(0);
+      expect(resultPartial.tabs.unviewed.length).toBe(2);
+      expect(resultPartial.tabs.unviewed.map((v) => v.id)).toEqual(['f3', 'f4']);
+    });
+
+    it('uses followerCache.users for rich user details in unviewed list', () => {
+      const snapshot: ViewerSnapshot = {
+        accountId: 'acc1',
+        mediaId: 'm1',
+        viewers: {
+          v1: {
+            id: 'u1',
+            username: 'viewer1',
+            fullName: 'Viewer One',
+            avatarUrl: null,
+            isVerified: false,
+            followedBy: null,
+            hasLiked: false,
+            viewedAt: 1728000000000,
+          },
+        },
+        totalReported: 1,
+        nextCursor: null,
+        capturedAt: Date.now(),
+      };
+
+      const richFollowerCache = {
+        ids: new Set(['u1', 'u2']),
+        users: new Map([
+          [
+            'u2',
+            {
+              pk: 'u2',
+              username: 'unviewed_friend',
+              fullName: 'Friend Two',
+              avatarUrl: 'https://instagram.fcgk.fbcdn.net/p.jpg',
+            },
+          ],
+        ]),
+        syncedAt: Date.now(),
+      };
+
+      const result = computeStoryAnalytics(snapshot, richFollowerCache);
+      expect(result.tabs.unviewed.length).toBe(1);
+      expect(result.tabs.unviewed[0].username).toBe('unviewed_friend');
+      expect(result.tabs.unviewed[0].fullName).toBe('Friend Two');
+      expect(result.tabs.unviewed[0].avatarUrl).toBe('https://instagram.fcgk.fbcdn.net/p.jpg');
     });
   });
 

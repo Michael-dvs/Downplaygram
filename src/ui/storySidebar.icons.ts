@@ -78,3 +78,11 @@ export const iconBadgeCheck = (size = 14, color = '#38bdf8'): string => `
   <path d="M12 2l2.4 2.4 3.4-.4 1.1 3.2 3 1.6-.8 3.3 1.9 2.8-2.3 2.5.2 3.4-3.3 1-1.6 3-3.1-.9L10 24l-2.4-2.4-3.4.4-1.1-3.2-3-1.6.8-3.3-1.9-2.8 2.3-2.5-.2-3.4 3.3-1 1.6-3 3.1.9L12 2zm-1.5 14l6.5-6.5-1.4-1.4-5.1 5.1-2.1-2.1-1.4 1.4 3.5 3.5z"/>
 </svg>
 `;
+
+export const iconRefresh = (size = 14, color = 'currentColor'): string => `
+<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M23 4v6h-6"></path>
+  <path d="M1 20v-6h6"></path>
+  <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+</svg>
+`;

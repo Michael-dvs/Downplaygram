@@ -109,3 +109,11 @@ export function isStoryOwner(
   }
   return routeUsername.toLowerCase() === resolvedAccount.username.toLowerCase();
 }
+
+/**
+ * Resolves the numeric active user ID for friendships API calls.
+ */
+export function resolveActiveUserId(): string | null {
+  const acc = resolveActiveAccount();
+  return acc.id;
+}

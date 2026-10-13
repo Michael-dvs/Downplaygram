@@ -24,13 +24,26 @@ import {
   iconAlertTriangle,
   iconInfo,
   iconBadgeCheck,
+  iconRefresh,
 } from './storySidebar.icons';
+import {
+  getCachedFollowers,
+  syncFollowers,
+  type CachedFollowersData,
+} from '../services/followerSync';
+import {
+  resolveActiveAccount,
+  resolveActiveUserId,
+  setActiveAccountFromPayload,
+} from '../content/story-analytics/account-resolver';
+import { computeStoryAnalytics, type FollowerCache } from '../analytics/storyAnalytics';
 import type {
   SidebarState,
   ViewerTab,
   AnalyticsResult,
   StoryMeta,
   StoryViewer,
+  ViewerSnapshot,
 } from './storySidebar.types';
 
 const STORAGE_KEY_PREFS = 'downplaygram_story_analytics_collapsed';
@@ -56,6 +69,10 @@ export class StorySidebarController {
   private searchQuery = '';
   private currentMeta: StoryMeta | null = null;
   private currentAnalytics: AnalyticsResult | null = null;
+  private currentSnapshot: ViewerSnapshot | null = null;
+  private followerCache: FollowerCache | null = null;
+  private isSyncingFollowers = false;
+  private syncProgressText = '';
   private killSwitch: KillSwitch;
   private abortController: AbortController | null = null;
   private eventCleanupFns: Array<() => void> = [];
@@ -75,6 +92,7 @@ export class StorySidebarController {
     try {
       this.abortController = new AbortController();
       this.loadCollapsedPreference();
+      this.loadInitialFollowerCache();
       this.render();
       this.attachIsolationListeners();
     } catch (err) {
@@ -215,6 +233,170 @@ export class StorySidebarController {
     }, 150);
   }
 
+  private async loadInitialFollowerCache(): Promise<void> {
+    try {
+      const activeUserId = resolveActiveUserId();
+      if (activeUserId) {
+        const cached = await getCachedFollowers(activeUserId);
+        if (cached && Array.isArray(cached.followers)) {
+          this.setFollowerCacheFromData(cached);
+          if (this.currentSnapshot) {
+            this.recomputeAnalytics();
+          }
+          this.updateSyncButtonDOM();
+        }
+      }
+    } catch (err) {
+      console.warn('[Downplaygram] Error loading initial follower cache:', err);
+    }
+  }
+
+  private setFollowerCacheFromData(cached: CachedFollowersData): void {
+    this.followerCache = {
+      ids: new Set(cached.followers.map((f) => f.pk)),
+      users: new Map(
+        cached.followers.map((f) => [
+          f.pk,
+          {
+            pk: f.pk,
+            username: f.username,
+            fullName: f.full_name,
+            avatarUrl: f.profile_pic_url,
+          },
+        ])
+      ),
+      syncedAt: cached.last_synced_at,
+      totalCount: cached.followers.length,
+    };
+  }
+
+  public setSnapshot(snapshot: ViewerSnapshot): void {
+    this.currentSnapshot = snapshot;
+  }
+
+  public getSnapshot(): ViewerSnapshot | null {
+    return this.currentSnapshot;
+  }
+
+  public getFollowerCache(): FollowerCache | null {
+    return this.followerCache;
+  }
+
+  public setFollowerCache(cache: FollowerCache | null): void {
+    this.followerCache = cache;
+    if (this.currentSnapshot) {
+      this.recomputeAnalytics();
+    }
+    this.updateSyncButtonDOM();
+  }
+
+  public recomputeAnalytics(): void {
+    if (!this.currentSnapshot) return;
+    const analytics = computeStoryAnalytics(
+      this.currentSnapshot,
+      this.followerCache,
+      this.currentMeta
+    );
+    this.updateAnalytics(analytics);
+  }
+
+  public async handleFollowerSync(): Promise<void> {
+    if (this.isSyncingFollowers) return;
+    const activeAcc = resolveActiveAccount();
+    let userId = activeAcc.id;
+
+    if (!userId && activeAcc.username) {
+      this.syncProgressText = 'Mendeteksi profil…';
+      this.updateSyncButtonDOM();
+      try {
+        const res = await fetch(
+          `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(activeAcc.username)}`,
+          {
+            headers: {
+              'X-IG-App-ID': '936619743392459',
+              'X-ASBD-ID': '129477',
+              'X-Requested-With': 'XMLHttpRequest',
+              Accept: 'application/json',
+            },
+            credentials: 'include',
+          }
+        );
+        if (res.ok) {
+          const pData = await res.json();
+          const fetchedId = pData?.data?.user?.id;
+          if (fetchedId) {
+            userId = String(fetchedId);
+            setActiveAccountFromPayload({ id: userId, username: activeAcc.username });
+          }
+        }
+      } catch {
+        // Fallback
+      }
+    }
+
+    if (!userId) {
+      this.syncProgressText = 'ID akun tidak ditemukan';
+      this.updateSyncButtonDOM();
+      return;
+    }
+
+    this.isSyncingFollowers = true;
+    this.syncProgressText = 'Menyinkronkan…';
+    this.updateSyncButtonDOM();
+
+    try {
+      const result = await syncFollowers(userId, {
+        onProgress: (loaded, total) => {
+          this.syncProgressText = total
+            ? `Menyinkronkan: ${loaded}/${total}…`
+            : `Menyinkronkan: ${loaded}…`;
+          this.updateSyncButtonDOM();
+        },
+      });
+
+      this.setFollowerCacheFromData(result);
+      this.syncProgressText = `Tersinkron (${result.followers.length})`;
+      if (this.currentSnapshot) {
+        this.recomputeAnalytics();
+      }
+    } catch (err) {
+      this.syncProgressText = String((err as Error)?.message || 'Gagal sinkron');
+    } finally {
+      this.isSyncingFollowers = false;
+      this.updateSyncButtonDOM();
+    }
+  }
+
+  private getSyncButtonLabel(): string {
+    if (this.isSyncingFollowers) {
+      return 'Menyinkronkan…';
+    }
+    if (this.followerCache && this.followerCache.ids.size > 0) {
+      return `Sinkronkan Followers (${this.followerCache.ids.size})`;
+    }
+    return 'Sinkronkan Followers';
+  }
+
+  private updateSyncButtonDOM(): void {
+    const btn = this.shadow.querySelector<HTMLButtonElement>('#dpg-sync-followers-btn');
+    const label = this.shadow.querySelector('.dpg-sync-label');
+    const icon = this.shadow.querySelector('.dpg-sync-icon');
+    const status = this.shadow.querySelector('.dpg-sync-status');
+
+    if (btn) {
+      btn.disabled = this.isSyncingFollowers;
+    }
+    if (label) {
+      label.textContent = this.getSyncButtonLabel();
+    }
+    if (icon) {
+      icon.classList.toggle('spinning', this.isSyncingFollowers);
+    }
+    if (status) {
+      status.textContent = this.syncProgressText;
+    }
+  }
+
   /**
    * Main Render Pipeline
    */
@@ -314,6 +496,15 @@ export class StorySidebarController {
                </div>`
             : ''
         }
+
+        <!-- Follower Baseline Sync Action -->
+        <div class="dpg-sync-banner">
+          <button type="button" class="dpg-sync-btn" id="dpg-sync-followers-btn" title="Sinkronkan daftar followers untuk menghitung penonton dan yang belum melihat" ${this.isSyncingFollowers ? 'disabled' : ''}>
+            <span class="dpg-sync-icon ${this.isSyncingFollowers ? 'spinning' : ''}">${iconRefresh(13, '#7dd3fc')}</span>
+            <span class="dpg-sync-label">${this.getSyncButtonLabel()}</span>
+          </button>
+          <span class="dpg-sync-status" id="dpg-sync-status">${this.syncProgressText}</span>
+        </div>
         
         <!-- 2x2 Metric Cards Grid -->
         <div class="dpg-metrics-grid">
@@ -420,7 +611,15 @@ export class StorySidebarController {
       });
     });
 
+    const syncBtn = this.shadow.querySelector<HTMLButtonElement>('#dpg-sync-followers-btn');
+    if (syncBtn) {
+      syncBtn.addEventListener('click', () => {
+        this.handleFollowerSync();
+      });
+    }
+
     this.updateMetricsDOM();
+    this.updateSyncButtonDOM();
   }
 
   private updateHeaderDOM(): void {
@@ -668,20 +867,30 @@ export class StorySidebarController {
     const avatarBox = document.createElement('div');
     avatarBox.className = 'dpg-avatar-box';
 
+    const fallbackDiv = this.createInitialsAvatar(viewer.username);
+    fallbackDiv.className = 'dpg-initials-avatar avatar-fallback';
+
     if (viewer.avatarUrl) {
+      fallbackDiv.style.display = 'none';
+
       const img = document.createElement('img');
       img.className = 'dpg-avatar-img';
-      img.src = viewer.avatarUrl;
+      // CRITICAL: Set referrerpolicy BEFORE src and remove any crossorigin attributes
+      img.referrerPolicy = 'no-referrer';
       img.setAttribute('referrerpolicy', 'no-referrer');
       img.loading = 'lazy';
-      img.alt = '';
+      img.alt = viewer.username;
+      img.src = viewer.avatarUrl;
       img.onerror = () => {
-        img.remove();
-        avatarBox.appendChild(this.createInitialsAvatar(viewer.username));
+        img.style.display = 'none';
+        fallbackDiv.style.display = 'flex';
       };
+
       avatarBox.appendChild(img);
+      avatarBox.appendChild(fallbackDiv);
     } else {
-      avatarBox.appendChild(this.createInitialsAvatar(viewer.username));
+      fallbackDiv.style.display = 'flex';
+      avatarBox.appendChild(fallbackDiv);
     }
 
     // User info container
@@ -966,6 +1175,67 @@ export class StorySidebarController {
         border: 1px solid rgba(245, 158, 11, 0.25);
         font-size: 11px;
         color: #fbbf24;
+      }
+
+      /* Follower Sync Action Banner */
+      .dpg-sync-banner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 10px;
+        border-radius: 8px;
+        background: rgba(30, 41, 59, 0.45);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+      }
+
+      .dpg-sync-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: rgba(56, 189, 248, 0.12);
+        border: 1px solid rgba(56, 189, 248, 0.3);
+        border-radius: 6px;
+        color: #7dd3fc;
+        padding: 5px 9px;
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: all 0.15s ease;
+        outline: none;
+      }
+
+      .dpg-sync-btn:hover:not(:disabled) {
+        background: rgba(56, 189, 248, 0.22);
+        color: #ffffff;
+      }
+
+      .dpg-sync-btn:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+      }
+
+      .dpg-sync-btn:focus-visible {
+        outline: 2px solid #38bdf8;
+      }
+
+      .dpg-sync-icon {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .dpg-sync-icon.spinning {
+        animation: dpg-spin 0.8s linear infinite;
+      }
+
+      .dpg-sync-status {
+        font-size: 10px;
+        color: #94a3b8;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 140px;
       }
 
       /* 2x2 Metrics Grid */
