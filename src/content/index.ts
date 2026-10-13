@@ -12,6 +12,7 @@ import { injectProfileAvatarButton } from './injectors/profile';
 import { setupStoryTrayHoverListeners } from './injectors/story-tray';
 import { mountGhostHub } from './ghost-hub';
 import { openGhostLightbox } from './ghost-hub/lightbox';
+import { startStoryRouteLifecycle } from './story-analytics/route-manager';
 import '../lib/media-cache';
 
 function isExcludedRoute(): boolean {
@@ -95,6 +96,9 @@ export default defineContentScript({
     // Initialize observer engine
     startObserver();
 
+    // Initialize story analytics route lifecycle
+    startStoryRouteLifecycle();
+
     // Initial injection pass
     runAllInjectors();
 
@@ -102,6 +106,7 @@ export default defineContentScript({
     onNavigate((url) => {
       checkUrlHashForGhostView();
       runAllInjectors();
+      startStoryRouteLifecycle().checkUrlChange();
     });
 
     // Re-run on relevant DOM hydrations
