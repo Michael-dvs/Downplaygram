@@ -34,6 +34,18 @@ import type {
 
 const STORAGE_KEY_PREFS = 'downplaygram_story_analytics_collapsed';
 
+function formatRelativeTime(epochMs: number): { relative: string; absolute: string } {
+  const diffSec = Math.max(0, Math.floor((Date.now() - epochMs) / 1000));
+  const absolute = new Date(epochMs).toLocaleString();
+  if (diffSec < 60) return { relative: 'baru saja', absolute };
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return { relative: `${diffMin}m lalu`, absolute };
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return { relative: `${diffHours}j lalu`, absolute };
+  const diffDays = Math.floor(diffHours / 24);
+  return { relative: `${diffDays}h lalu`, absolute };
+}
+
 export class StorySidebarController {
   private host: HTMLElement;
   private shadow: ShadowRoot;
@@ -226,6 +238,7 @@ export class StorySidebarController {
               <div class="dpg-header-left">
                 <span class="dpg-title">${STRINGS.TITLE}</span>
                 <span class="dpg-slide-counter"></span>
+                <span class="dpg-story-time"></span>
               </div>
               <div class="dpg-header-right">
                 <span class="dpg-coverage-badge"></span>
@@ -412,6 +425,7 @@ export class StorySidebarController {
   private updateHeaderDOM(): void {
     const counterEl = this.shadow.querySelector('.dpg-slide-counter');
     const badgeEl = this.shadow.querySelector('.dpg-coverage-badge');
+    const timeEl = this.shadow.querySelector('.dpg-story-time');
 
     if (counterEl) {
       if (this.currentMeta && this.currentMeta.slideIndex !== null && this.currentMeta.slideCount !== null) {
@@ -420,7 +434,17 @@ export class StorySidebarController {
           this.currentMeta.slideCount
         );
       } else {
-        counterEl.textContent = '';
+        counterEl.textContent = this.currentMeta ? STRINGS.DATA_UNAVAILABLE : '';
+      }
+    }
+
+    if (timeEl) {
+      if (this.currentMeta?.takenAt) {
+        const { relative, absolute } = formatRelativeTime(this.currentMeta.takenAt);
+        timeEl.textContent = `• ${relative}`;
+        timeEl.setAttribute('title', absolute);
+      } else {
+        timeEl.textContent = '';
       }
     }
 
@@ -597,17 +621,39 @@ export class StorySidebarController {
       return;
     }
 
-    // Render items with chunking to protect frame rate on large lists
+    // Render items with chunking (windowed incremental rendering) for large lists
+    const CHUNK_SIZE = 100;
+    const initialLimit = Math.min(filtered.length, CHUNK_SIZE);
     const fragment = document.createDocumentFragment();
-    const limit = Math.min(filtered.length, 300); // Window cap with incremental expansion
 
-    for (let i = 0; i < limit; i++) {
+    for (let i = 0; i < initialLimit; i++) {
       const viewer = filtered[i]!;
-      const row = this.createViewerRowElement(viewer);
-      fragment.appendChild(row);
+      fragment.appendChild(this.createViewerRowElement(viewer));
     }
 
     listInner.appendChild(fragment);
+
+    let currentRendered = initialLimit;
+    const scrollContainer = this.shadow.querySelector('.dpg-viewer-list');
+    if (scrollContainer && filtered.length > initialLimit) {
+      const onScroll = () => {
+        if (
+          scrollContainer.scrollTop + scrollContainer.clientHeight >=
+          scrollContainer.scrollHeight - 80
+        ) {
+          if (currentRendered < filtered.length) {
+            const nextLimit = Math.min(currentRendered + CHUNK_SIZE, filtered.length);
+            const nextFrag = document.createDocumentFragment();
+            for (let i = currentRendered; i < nextLimit; i++) {
+              nextFrag.appendChild(this.createViewerRowElement(filtered[i]!));
+            }
+            listInner.appendChild(nextFrag);
+            currentRendered = nextLimit;
+          }
+        }
+      };
+      scrollContainer.addEventListener('scroll', onScroll, { passive: true });
+    }
   }
 
   private createViewerRowElement(viewer: StoryViewer): HTMLElement {
