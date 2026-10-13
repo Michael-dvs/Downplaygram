@@ -1,0 +1,18 @@
+{
+  "status": "ok",
+  "users": [
+    {
+      "pk": "3001",
+      "username": "minimal_user"
+    },
+    {
+      "id": "3002",
+      "username": "id_field_user",
+      "full_name": null,
+      "profile_pic_url": null,
+      "is_verified": null,
+      "friendship_status": null,
+      "has_liked": null
+    }
+  ]
+}

@@ -13,6 +13,12 @@ export default defineContentScript({
   runAt: 'document_start',
   main() {
     try {
+      const INTERCEPTOR_SYMBOL = Symbol.for('downplaygram.interceptor.v2');
+      if ((window as any)[INTERCEPTOR_SYMBOL]) {
+        return;
+      }
+      (window as any)[INTERCEPTOR_SYMBOL] = true;
+
       const XHR = XMLHttpRequest.prototype;
       const originalOpen = XHR.open;
       const originalSend = XHR.send;
@@ -187,6 +193,45 @@ export default defineContentScript({
         } catch {}
       }
 
+      function relayStoryAnalytics(url: string, rawText: string) {
+        if (!rawText || rawText.length > 5 * 1024 * 1024) return;
+        try {
+          const json = JSON.parse(rawText);
+          const isViewerList = url.includes('list_reel_media_viewer');
+          const isStoryReel =
+            url.includes('reels_media') ||
+            url.includes('user_story_feed') ||
+            url.includes('graphql/query');
+
+          if (isViewerList) {
+            window.postMessage(
+              {
+                source: 'downplaygram',
+                channel: 'story-analytics',
+                v: 1,
+                type: 'VIEWER_LIST_PAYLOAD',
+                payload: { url, data: json },
+              },
+              window.location.origin
+            );
+          } else if (
+            isStoryReel &&
+            (json.reels || json.reels_media || (json.data && (json.data.xdt_api__v1__feed__reels_media || json.data.reels_media)))
+          ) {
+            window.postMessage(
+              {
+                source: 'downplaygram',
+                channel: 'story-analytics',
+                v: 1,
+                type: 'STORY_REEL_PAYLOAD',
+                payload: { url, data: json },
+              },
+              window.location.origin
+            );
+          }
+        } catch {}
+      }
+
       // Intercept Fetch API
       window.fetch = async function (...args) {
         const response = await originalFetch.apply(this, args);
@@ -194,14 +239,14 @@ export default defineContentScript({
           const rawUrl = typeof args[0] === 'string' ? args[0] : (args[0] && 'url' in args[0] ? (args[0] as Request).url : '');
           const url = String(rawUrl || '');
 
-          if (
-            url.includes('/api/v1/') ||
-            url.includes('/graphql/query')
-          ) {
+          if (url.includes('/api/v1/') || url.includes('/graphql/query')) {
             const clone = response.clone();
             clone
               .text()
-              .then(handleData)
+              .then((text) => {
+                handleData(text);
+                relayStoryAnalytics(url, text);
+              })
               .catch(() => {});
           }
         } catch {}
@@ -216,10 +261,19 @@ export default defineContentScript({
 
       XHR.send = function () {
         this.addEventListener('load', function () {
-          const reqUrl = (this as any)._downplaygram_url || '';
-          if (reqUrl && (reqUrl.includes('/api/v1/') || reqUrl.includes('/graphql/query'))) {
-            handleData(this.responseText);
-          }
+          try {
+            const reqUrl = (this as any)._downplaygram_url || '';
+            if (reqUrl && (reqUrl.includes('/api/v1/') || reqUrl.includes('/graphql/query'))) {
+              const text =
+                this.responseType === '' || this.responseType === 'text'
+                  ? this.responseText
+                  : (this.responseType === 'json' ? JSON.stringify(this.response) : '');
+              if (text) {
+                handleData(text);
+                relayStoryAnalytics(reqUrl, text);
+              }
+            }
+          } catch {}
         });
         return originalSend.apply(this, arguments as any);
       };

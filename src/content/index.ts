@@ -13,6 +13,7 @@ import { setupStoryTrayHoverListeners } from './injectors/story-tray';
 import { mountGhostHub } from './ghost-hub';
 import { openGhostLightbox } from './ghost-hub/lightbox';
 import { startStoryRouteLifecycle } from './story-analytics/route-manager';
+import { setupStoryRelayListener } from './story-analytics/relay-listener';
 import '../lib/media-cache';
 
 function isExcludedRoute(): boolean {
@@ -96,8 +97,9 @@ export default defineContentScript({
     // Initialize observer engine
     startObserver();
 
-    // Initialize story analytics route lifecycle
+    // Initialize story analytics route lifecycle & relay listener
     startStoryRouteLifecycle();
+    setupStoryRelayListener();
 
     // Initial injection pass
     runAllInjectors();

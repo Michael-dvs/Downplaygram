@@ -1,0 +1,5 @@
+{
+  "status": "fail",
+  "message": "checkpoint_required",
+  "error_type": "checkpoint_challenge"
+}
