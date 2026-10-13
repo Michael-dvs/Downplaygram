@@ -10,6 +10,7 @@
  */
 
 import { safeRemoveNode, KillSwitch, STORY_SIDEBAR_TAG } from '../lib/story-analytics/utils';
+export { STORY_SIDEBAR_TAG };
 import { STRINGS } from './storySidebar.strings';
 import {
   iconChevronLeft,
