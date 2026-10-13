@@ -41,7 +41,8 @@ export function computeStoryAnalytics(
   const reportedTotal = snapshot.totalReported;
 
   // Memoization check
-  const memoKey = `${snapshot.mediaId}_${loadedCount}_${reportedTotal ?? 'null'}_${snapshot.capturedAt}_${meta?.takenAt ?? 'null'}`;
+  const prevTotalsKey = previousSlideTotals ? previousSlideTotals.join(',') : 'none';
+  const memoKey = `${snapshot.mediaId}_${loadedCount}_${reportedTotal ?? 'null'}_${snapshot.capturedAt}_${meta?.takenAt ?? 'null'}_${prevTotalsKey}`;
   const cached = memoCache.get(snapshot.mediaId);
   if (cached && cached.key === memoKey) {
     return cached.result;
