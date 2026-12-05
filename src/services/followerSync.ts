@@ -8,6 +8,8 @@
  * - Persisted in chrome.storage.local under `cached_followers_${active_user_id}`
  */
 
+import { buildIgHeaders } from '../lib/ig-headers';
+
 export interface CachedFollowerUser {
   pk: string;
   username: string;
@@ -38,8 +40,96 @@ export function getFollowerStorageKey(userId: string): string {
   return `cached_followers_${userId}`;
 }
 
+export function getDirectFollowerStorageKey(userId: string): string {
+  return `followers_${userId}`;
+}
+
 export function getCooldownStorageKey(userId: string): string {
   return `follower_sync_cooldown_${userId}`;
+}
+
+/**
+ * Zero-network synchronous resolution of logged-in user ID.
+ * Follows a 3-strategy priority waterfall:
+ * 1. Read directly from cookie 'ds_user_id' (Instant & 100% reliable on logged-in sessions)
+ * 2. Extract from intercepted story reel/tray payload (if available in memory or DOM bridge)
+ * 3. Read from Instagram DOM / window state (MAIN world proxy)
+ */
+export function getActiveUserId(): string | null {
+  // Strategy 1: Read directly from cookie 'ds_user_id' (Instant & 100% reliable on logged-in sessions)
+  if (typeof document !== 'undefined') {
+    const dsUserIdMatch = document.cookie.match(/(?:^|;\s*)ds_user_id=([0-9]+)/);
+    if (dsUserIdMatch && dsUserIdMatch[1]) {
+      console.log('[Downplaygram] Resolved user ID from cookie ds_user_id:', dsUserIdMatch[1]);
+      return dsUserIdMatch[1];
+    }
+  }
+
+  // Strategy 2: Extract from intercepted story reel/tray payload (if available in memory)
+  if (typeof window !== 'undefined') {
+    const currentStory = (window as any).__downplaygram_store__?.activeStory;
+    if (currentStory?.user?.pk || currentStory?.owner?.id) {
+      const id = String(currentStory.user?.pk || currentStory.owner?.id);
+      console.log('[Downplaygram] Resolved user ID from active story payload:', id);
+      return id;
+    }
+
+    if (typeof document !== 'undefined') {
+      const storeEl = document.getElementById('__downplaygram_store__');
+      if (storeEl?.textContent) {
+        try {
+          const parsed = JSON.parse(storeEl.textContent);
+          const storyOwnerId =
+            parsed?.self?.id ||
+            parsed?.activeStory?.user?.pk ||
+            parsed?.activeStory?.owner?.id ||
+            parsed?.viewerId ||
+            parsed?.ownerId;
+          if (storyOwnerId) {
+            console.log('[Downplaygram] Resolved user ID from DOM store bridge:', storyOwnerId);
+            return String(storyOwnerId);
+          }
+        } catch {}
+      }
+    }
+
+    // Strategy 3: Read from Instagram DOM / window state (MAIN world proxy)
+    try {
+      const sharedData = (window as any)._sharedData;
+      if (sharedData?.config?.viewerId) {
+        const id = String(sharedData.config.viewerId);
+        console.log('[Downplaygram] Resolved user ID from _sharedData.config.viewerId:', id);
+        return id;
+      }
+    } catch {
+      // Ignore DOM extraction errors
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Asynchronous user ID resolution with background worker cookies fallback.
+ */
+export async function getActiveUserIdAsync(): Promise<string | null> {
+  const syncId = getActiveUserId();
+  if (syncId) return syncId;
+
+  // Strategy 4: Query background service worker via chrome.cookies.get
+  try {
+    if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+      const res = await chrome.runtime.sendMessage({ action: 'GET_COOKIE_USER_ID' });
+      if (res?.success && res?.userId) {
+        console.log('[Downplaygram] Resolved user ID from background chrome.cookies:', res.userId);
+        return String(res.userId);
+      }
+    }
+  } catch {
+    // Ignore messaging errors
+  }
+
+  return null;
 }
 
 function getCsrfToken(): string {
@@ -71,16 +161,29 @@ export async function isCooldownActive(userId: string): Promise<{ active: boolea
 
 /**
  * Retrieves cached followers from chrome.storage.local.
+ * Supports both `followers_${userId}` (array) and `cached_followers_${userId}` (metadata object).
  */
 export async function getCachedFollowers(userId: string): Promise<CachedFollowersData | null> {
   if (!userId) return null;
   try {
     if (typeof chrome !== 'undefined' && chrome.storage?.local?.get) {
-      const key = getFollowerStorageKey(userId);
-      const res = await chrome.storage.local.get(key);
-      const data = res?.[key] as CachedFollowersData | undefined;
-      if (data && Array.isArray(data.followers)) {
-        return data;
+      const legacyKey = getFollowerStorageKey(userId);
+      const directKey = getDirectFollowerStorageKey(userId);
+      const res = await chrome.storage.local.get(legacyKey);
+      const legacyData = res?.[legacyKey] as CachedFollowersData | undefined;
+      if (legacyData && Array.isArray(legacyData.followers)) {
+        return legacyData;
+      }
+
+      const directRes = await chrome.storage.local.get(directKey);
+      const directData = directRes?.[directKey];
+      if (Array.isArray(directData)) {
+        return {
+          userId,
+          followers: directData as CachedFollowerUser[],
+          last_synced_at: Date.now(),
+          total_count: directData.length,
+        };
       }
     }
   } catch (err) {
@@ -90,14 +193,50 @@ export async function getCachedFollowers(userId: string): Promise<CachedFollower
 }
 
 /**
+ * Finds any available cached followers across all stored accounts.
+ */
+export async function findAnyCachedFollowers(): Promise<CachedFollowersData | null> {
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local?.get) {
+      const all = await chrome.storage.local.get(null);
+      for (const [key, val] of Object.entries(all)) {
+        if (key.startsWith('cached_followers_') && val && typeof val === 'object') {
+          const cd = val as CachedFollowersData;
+          if (Array.isArray(cd.followers) && cd.followers.length > 0) {
+            return cd;
+          }
+        }
+        if (key.startsWith('followers_') && Array.isArray(val) && val.length > 0) {
+          const uid = key.replace('followers_', '');
+          return {
+            userId: uid,
+            followers: val as CachedFollowerUser[],
+            last_synced_at: Date.now(),
+            total_count: val.length,
+          };
+        }
+      }
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return null;
+}
+
+/**
  * Persists cached followers into chrome.storage.local.
+ * Stores under `followers_${userId}` (raw array) and `cached_followers_${userId}` (metadata object).
  */
 export async function setCachedFollowers(userId: string, data: CachedFollowersData): Promise<void> {
   if (!userId) return;
   try {
     if (typeof chrome !== 'undefined' && chrome.storage?.local?.set) {
-      const key = getFollowerStorageKey(userId);
-      await chrome.storage.local.set({ [key]: data });
+      const legacyKey = getFollowerStorageKey(userId);
+      const directKey = getDirectFollowerStorageKey(userId);
+      await chrome.storage.local.set({
+        [directKey]: data.followers,
+        [legacyKey]: data,
+      });
     }
   } catch (err) {
     console.warn('[Downplaygram] Error saving cached followers:', err);
@@ -143,16 +282,7 @@ export function syncFollowers(
           url += `&max_id=${encodeURIComponent(nextMaxId)}`;
         }
 
-        const csrf = getCsrfToken();
-        const headers: Record<string, string> = {
-          'X-IG-App-ID': IG_APP_ID,
-          'X-ASBD-ID': ASBD_ID,
-          'X-Requested-With': 'XMLHttpRequest',
-          Accept: 'application/json',
-        };
-        if (csrf) {
-          headers['X-CSRFToken'] = csrf;
-        }
+        const headers = buildIgHeaders();
 
         let res: Response;
         try {

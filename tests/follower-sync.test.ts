@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * Unit Tests for Follower Baseline Sync Engine
  * Tests pagination, rate-limit cooldown, single-flight locking, and storage caching.
@@ -11,6 +12,8 @@ import {
   isCooldownActive,
   getFollowerStorageKey,
   getCooldownStorageKey,
+  getActiveUserId,
+  getActiveUserIdAsync,
 } from '../src/services/followerSync';
 
 describe('Follower Sync Engine', () => {
@@ -59,6 +62,26 @@ describe('Follower Sync Engine', () => {
     const retrieved = await getCachedFollowers(userId);
     expect(retrieved).toEqual(data);
     expect(mockStorage[getFollowerStorageKey(userId)]).toEqual(data);
+    // Verifies followers_${userId} stores the pure array of follower accounts
+    expect(mockStorage[`followers_${userId}`]).toEqual(data.followers);
+  });
+
+  it('correctly reads directly from followers_${userId} raw array when legacy key is absent', async () => {
+    const userId = 'direct_user';
+    const rawArray = [
+      {
+        pk: '777',
+        username: 'direct_follower',
+        full_name: 'Direct Follower',
+        profile_pic_url: 'https://fbcdn.net/p.jpg',
+      },
+    ];
+
+    mockStorage[`followers_${userId}`] = rawArray;
+    const retrieved = await getCachedFollowers(userId);
+    expect(retrieved).not.toBeNull();
+    expect(retrieved?.followers).toEqual(rawArray);
+    expect(retrieved?.userId).toBe(userId);
   });
 
   it('paginates across multiple pages and accumulates unique followers', async () => {
@@ -165,5 +188,92 @@ describe('Follower Sync Engine', () => {
     const [res1, res2] = await Promise.all([call1, call2]);
     expect(res1).toBe(res2);
     expect(res1.followers.length).toBe(1);
+  });
+
+  describe('Zero-Network Active User ID Resolution', () => {
+    function clearCookies() {
+      const cookies = document.cookie.split(';');
+      for (const cookie of cookies) {
+        const eqPos = cookie.indexOf('=');
+        const name = eqPos > -1 ? cookie.slice(0, eqPos).trim() : cookie.trim();
+        if (name) {
+          document.cookie = `${name}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/;`;
+        }
+      }
+    }
+
+    beforeEach(() => {
+      clearCookies();
+      delete (window as any).__downplaygram_store__;
+      delete (window as any)._sharedData;
+      const el = document.getElementById('__downplaygram_store__');
+      if (el) el.remove();
+    });
+
+    afterEach(() => {
+      clearCookies();
+      delete (window as any).__downplaygram_store__;
+      delete (window as any)._sharedData;
+      const el = document.getElementById('__downplaygram_store__');
+      if (el) el.remove();
+    });
+
+    it('resolves active user ID from ds_user_id cookie (Strategy 1)', () => {
+      document.cookie = 'ds_user_id=123456789; path=/';
+      expect(getActiveUserId()).toBe('123456789');
+    });
+
+    it('resolves active user ID from in-memory activeStory store (Strategy 2)', () => {
+      document.cookie = 'csrftoken=xyz; path=/'; // no ds_user_id
+      (window as any).__downplaygram_store__ = {
+        activeStory: {
+          user: { pk: '987654321' },
+        },
+      };
+      expect(getActiveUserId()).toBe('987654321');
+    });
+
+    it('resolves active user ID from DOM store bridge element (Strategy 2 fallback)', () => {
+      document.cookie = 'csrftoken=xyz; path=/';
+      const storeEl = document.createElement('div');
+      storeEl.id = '__downplaygram_store__';
+      storeEl.textContent = JSON.stringify({
+        activeStory: {
+          owner: { id: '44556677' },
+        },
+      });
+      document.body.appendChild(storeEl);
+
+      expect(getActiveUserId()).toBe('44556677');
+    });
+
+    it('resolves active user ID from window._sharedData (Strategy 3)', () => {
+      document.cookie = 'csrftoken=xyz; path=/';
+      (window as any)._sharedData = {
+        config: {
+          viewerId: '55667788',
+        },
+      };
+      expect(getActiveUserId()).toBe('55667788');
+    });
+
+    it('returns null synchronously if no sources are available', () => {
+      document.cookie = 'sessionid=none; path=/';
+      expect(getActiveUserId()).toBeNull();
+    });
+
+    it('resolves active user ID via background worker cookie fallback (Strategy 4 / Async)', async () => {
+      document.cookie = 'sessionid=none; path=/';
+      (chrome as any).runtime = {
+        sendMessage: vi.fn().mockResolvedValue({
+          success: true,
+          userId: '9988776655',
+        }),
+      };
+
+      const resolved = await getActiveUserIdAsync();
+      expect(resolved).toBe('9988776655');
+      expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({ action: 'GET_COOKIE_USER_ID' });
+    });
   });
 });

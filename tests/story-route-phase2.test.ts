@@ -103,6 +103,25 @@ describe('Phase 2 - Route Matcher & Lifecycle Engine', () => {
       expect(resolved.username).toBe('creator_user');
     });
 
+    it('never gets fooled by story author links outside navigation bar', () => {
+      resetActiveAccount();
+
+      // Simulate story viewer header containing another user's avatar link (not inside <nav>)
+      const section = document.createElement('section');
+      const strangerLink = document.createElement('a');
+      strangerLink.setAttribute('href', '/stranger_author/');
+      strangerLink.setAttribute('role', 'link');
+      const strangerImg = document.createElement('img');
+      strangerImg.setAttribute('alt', "stranger_author's profile picture");
+      strangerLink.appendChild(strangerImg);
+      section.appendChild(strangerLink);
+      document.body.appendChild(section);
+
+      const resolved = resolveActiveAccount();
+      expect(resolved.username).toBeNull();
+      expect(isStoryOwner('stranger_author', resolved)).toBe(false);
+    });
+
     it('accurately evaluates isStoryOwner', () => {
       const active = { id: '1', username: 'owner_user' };
 
@@ -117,16 +136,30 @@ describe('Phase 2 - Route Matcher & Lifecycle Engine', () => {
   });
 
   describe('Lifecycle Engine & Transition Sequences', () => {
-    it('mounts sidebar on story route and sets unavailable_not_owner if not owner', () => {
+    it('does NOT mount sidebar when opening another user story (strict owner-only)', () => {
       setActiveAccountFromPayload({ username: 'my_user' });
 
       const lifecycle = new StoryRouteLifecycle();
       lifecycle.handleRouteChange('/stories/someone_else/12345/');
 
       const host = document.querySelector(STORY_SIDEBAR_TAG);
-      expect(host).not.toBeNull();
-      const sidebar = getStorySidebar();
-      expect(sidebar?.getState()).toBe('unavailable_not_owner');
+      expect(host).toBeNull();
+      expect(getStorySidebar()).toBeNull();
+
+      lifecycle.destroy();
+    });
+
+    it('immediately unmounts sidebar when transitioning from own story to another user story', () => {
+      setActiveAccountFromPayload({ username: 'my_user' });
+
+      const lifecycle = new StoryRouteLifecycle();
+      lifecycle.handleRouteChange('/stories/my_user/12345/');
+      expect(document.querySelector(STORY_SIDEBAR_TAG)).not.toBeNull();
+
+      // Auto-advance or click into another user's story
+      lifecycle.handleRouteChange('/stories/friend_account/99999/');
+      expect(document.querySelector(STORY_SIDEBAR_TAG)).toBeNull();
+      expect(getStorySidebar()).toBeNull();
 
       lifecycle.destroy();
     });

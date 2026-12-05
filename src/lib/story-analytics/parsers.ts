@@ -12,6 +12,10 @@ export interface ParsedViewerPage {
   nextCursor: string | null;
 }
 
+export interface ParsedReelMeta extends StoryMeta {
+  ownerUsername?: string;
+}
+
 export function cleanMediaId(raw: string): string {
   if (!raw) return '';
   const match = /^([A-Za-z0-9]+)(?:_\d+)?$/.exec(raw);
@@ -25,8 +29,8 @@ export function extractMediaIdFromViewerUrl(url: string): string | null {
 }
 
 /**
- * Defensive parser for Instagram Story Viewer list API response:
- * Endpoint: /api/v1/media/{media_id}/list_reel_media_viewer/
+ * Defensive parser for Instagram Story Viewer list API response (REST & GraphQL):
+ * Endpoint: /api/v1/media/{media_id}/list_reel_media_viewer/ or /api/graphql
  */
 export function parseViewerListPayload(payload: unknown, requestUrl = ''): ParsedViewerPage | null {
   if (!payload || typeof payload !== 'object') {
@@ -36,22 +40,26 @@ export function parseViewerListPayload(payload: unknown, requestUrl = ''): Parse
   try {
     const root = payload as Record<string, unknown>;
 
-    // Handle standard list_reel_media_viewer responses
-    // or wrapped data (GraphQL / xdt_api responses)
     let container = root;
     if (root.data && typeof root.data === 'object') {
       const data = root.data as Record<string, unknown>;
       container = (data.xdt_api__v1__media__list_reel_media_viewer ||
+        data.story_viewers ||
         data.media ||
         data) as Record<string, unknown>;
     }
 
-    const rawUsers = container.users || (container.story_viewers as unknown);
+    let rawUsers: unknown = container.users || container.story_viewers;
+    if (!Array.isArray(rawUsers) && container.edges && Array.isArray(container.edges)) {
+      rawUsers = (container.edges as Array<Record<string, unknown>>)
+        .map((e) => e?.node)
+        .filter(Boolean);
+    }
+
     if (!Array.isArray(rawUsers)) {
       return null;
     }
 
-    // Determine mediaId from URL or container
     let mediaId = extractMediaIdFromViewerUrl(requestUrl);
     if (!mediaId && (container.media_id || container.pk || container.id)) {
       const rawId = String(container.media_id || container.pk || container.id);
@@ -61,7 +69,6 @@ export function parseViewerListPayload(payload: unknown, requestUrl = ''): Parse
       mediaId = 'unknown_media';
     }
 
-    // Determine total reported count
     let totalReported: number | null = null;
     if (typeof container.user_count === 'number') {
       totalReported = container.user_count;
@@ -69,14 +76,22 @@ export function parseViewerListPayload(payload: unknown, requestUrl = ''): Parse
       totalReported = container.total_viewer_count;
     } else if (typeof container.viewer_count === 'number') {
       totalReported = container.viewer_count;
+    } else if (typeof container.count === 'number') {
+      totalReported = container.count;
     }
 
-    // Determine pagination cursor
     let nextCursor: string | null = null;
     if (typeof container.next_max_id === 'string' && container.next_max_id.trim()) {
       nextCursor = container.next_max_id.trim();
     } else if (typeof container.next_cursor === 'string' && container.next_cursor.trim()) {
       nextCursor = container.next_cursor.trim();
+    } else if (
+      container.page_info &&
+      typeof container.page_info === 'object' &&
+      (container.page_info as Record<string, unknown>).has_next_page &&
+      typeof (container.page_info as Record<string, unknown>).end_cursor === 'string'
+    ) {
+      nextCursor = String((container.page_info as Record<string, unknown>).end_cursor).trim();
     }
 
     const viewers: StoryViewer[] = [];
@@ -84,41 +99,83 @@ export function parseViewerListPayload(payload: unknown, requestUrl = ''): Parse
     for (const item of rawUsers) {
       if (!item || typeof item !== 'object') continue;
       const u = item as Record<string, unknown>;
+      const nestedUser =
+        u.user && typeof u.user === 'object' ? (u.user as Record<string, unknown>) : null;
 
-      const idVal = u.pk || u.id;
+      const idVal = u.pk ?? u.id ?? nestedUser?.pk ?? nestedUser?.id;
       if (idVal === undefined || idVal === null) continue;
       const id = String(idVal);
 
-      if (typeof u.username !== 'string' || !u.username) continue;
-      const username = u.username;
+      const usernameVal =
+        typeof u.username === 'string' && u.username
+          ? u.username
+          : nestedUser && typeof nestedUser.username === 'string' && nestedUser.username
+            ? nestedUser.username
+            : null;
+      if (!usernameVal) continue;
+      const username = usernameVal;
 
-      const fullName = typeof u.full_name === 'string' ? u.full_name : null;
+      const fullName =
+        typeof u.full_name === 'string' && u.full_name
+          ? u.full_name
+          : nestedUser && typeof nestedUser.full_name === 'string'
+            ? nestedUser.full_name
+            : null;
+
       const avatarUrl =
-        typeof u.profile_pic_url === 'string' && u.profile_pic_url ? u.profile_pic_url : null;
-      const isVerified = typeof u.is_verified === 'boolean' ? u.is_verified : null;
+        typeof u.profile_pic_url === 'string' && u.profile_pic_url
+          ? u.profile_pic_url
+          : nestedUser && typeof nestedUser.profile_pic_url === 'string' && nestedUser.profile_pic_url
+            ? nestedUser.profile_pic_url
+            : null;
 
-      // Extract followed_by from friendship_status 〔PERLU VERIFIKASI MANUAL〕
+      const isVerified =
+        typeof u.is_verified === 'boolean'
+          ? u.is_verified
+          : typeof nestedUser?.is_verified === 'boolean'
+            ? nestedUser.is_verified
+            : null;
+
       let followedBy: Tri = null;
-      if (u.friendship_status && typeof u.friendship_status === 'object') {
-        const fs = u.friendship_status as Record<string, unknown>;
-        if (typeof fs.followed_by === 'boolean') {
-          followedBy = fs.followed_by;
-        }
+      const friendshipStatus =
+        u.friendship_status && typeof u.friendship_status === 'object'
+          ? (u.friendship_status as Record<string, unknown>)
+          : nestedUser?.friendship_status && typeof nestedUser.friendship_status === 'object'
+            ? (nestedUser.friendship_status as Record<string, unknown>)
+            : null;
+
+      if (friendshipStatus && typeof friendshipStatus.followed_by === 'boolean') {
+        followedBy = friendshipStatus.followed_by;
       } else if (typeof u.followed_by === 'boolean') {
         followedBy = u.followed_by;
+      } else if (typeof nestedUser?.followed_by === 'boolean') {
+        followedBy = nestedUser.followed_by;
       }
 
-      // Extract has_liked 〔PERLU VERIFIKASI MANUAL〕
       let hasLiked: Tri = null;
-      if (typeof u.has_liked === 'boolean') {
+      const hasLikeStatus = Boolean(
+        u.has_liked === true ||
+          nestedUser?.has_liked === true ||
+          u.reaction_type === 'like' ||
+          u.story_reaction === 'like' ||
+          nestedUser?.reaction_type === 'like' ||
+          nestedUser?.story_reaction === 'like'
+      );
+
+      if (hasLikeStatus) {
+        hasLiked = true;
+      } else if (u.has_liked === false || nestedUser?.has_liked === false) {
+        hasLiked = false;
+      } else if (typeof u.has_liked === 'boolean') {
         hasLiked = u.has_liked;
+      } else if (typeof nestedUser?.has_liked === 'boolean') {
+        hasLiked = nestedUser.has_liked;
       }
 
-      // Extract view time
       let viewedAt: number | null = null;
-      const rawTime = u.view_time || u.timestamp || u.viewed_at;
+      const rawTime =
+        u.view_time ?? u.timestamp ?? u.viewed_at ?? nestedUser?.view_time ?? nestedUser?.timestamp;
       if (typeof rawTime === 'number' && !isNaN(rawTime) && rawTime > 0) {
-        // If in seconds (10 digits), convert to ms
         viewedAt = rawTime < 1e11 ? rawTime * 1000 : rawTime;
       }
 
@@ -146,26 +203,34 @@ export function parseViewerListPayload(payload: unknown, requestUrl = ''): Parse
 }
 
 /**
- * Defensive parser for Instagram Story Reels / Story Tray API response
- * Extracts StoryMeta items (takenAt, mediaId, slideIndex, slideCount).
+ * Defensive parser for Instagram Story Reels / Story Tray API response (REST & GraphQL).
+ * Extracts StoryMeta items (takenAt, mediaId, slideIndex, slideCount, ownerUsername).
  */
-export function parseReelsPayload(payload: unknown): StoryMeta[] | null {
+export function parseReelsPayload(payload: unknown): ParsedReelMeta[] | null {
   if (!payload || typeof payload !== 'object') {
     return null;
   }
 
   try {
     const root = payload as Record<string, unknown>;
-    const metas: StoryMeta[] = [];
+    const metas: ParsedReelMeta[] = [];
 
-    // reels_media can be array or reels object
+    const dataObj = root.data && typeof root.data === 'object' ? (root.data as Record<string, unknown>) : null;
+    const gqlMedia = dataObj?.xdt_api__v1__feed__reels_media as Record<string, unknown> | undefined;
+    const gqlTray = dataObj?.xdt_api__v1__feed__reels_tray as Record<string, unknown> | undefined;
+
     let reelsList: Array<Record<string, unknown>> = [];
     if (Array.isArray(root.reels_media)) {
       reelsList = root.reels_media as Array<Record<string, unknown>>;
     } else if (root.reels && typeof root.reels === 'object') {
       reelsList = Object.values(root.reels) as Array<Record<string, unknown>>;
+    } else if (gqlMedia && Array.isArray(gqlMedia.reels_media)) {
+      reelsList = gqlMedia.reels_media as Array<Record<string, unknown>>;
+    } else if (gqlTray && Array.isArray(gqlTray.tray)) {
+      reelsList = gqlTray.tray as Array<Record<string, unknown>>;
+    } else if (dataObj && Array.isArray(dataObj.reels_media)) {
+      reelsList = dataObj.reels_media as Array<Record<string, unknown>>;
     } else if (Array.isArray(root.items)) {
-      // Single reel items array
       reelsList = [root];
     }
 
@@ -179,8 +244,10 @@ export function parseReelsPayload(payload: unknown): StoryMeta[] | null {
       if (!Array.isArray(items)) continue;
 
       const slideCount = items.length;
-      const userObj = (reel.user || {}) as Record<string, unknown>;
+      const userObj = (reel.user || reel.owner || {}) as Record<string, unknown>;
       const accountId = String(userObj.pk || userObj.id || reel.id || '');
+      const ownerUsername =
+        typeof userObj.username === 'string' ? userObj.username.toLowerCase() : undefined;
 
       items.forEach((item, index) => {
         if (!item || typeof item !== 'object') return;
@@ -200,6 +267,7 @@ export function parseReelsPayload(payload: unknown): StoryMeta[] | null {
           takenAt,
           slideIndex: index,
           slideCount,
+          ownerUsername,
         });
       });
     }

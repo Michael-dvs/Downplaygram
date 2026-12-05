@@ -174,6 +174,47 @@ describe('Phase 1 - Story Sidebar & Foundation Utilities', () => {
       expect(shadow?.querySelector('#val-likers')?.textContent).toBe('15');
       expect(shadow?.querySelector('#val-dropoff')?.textContent).toBe('12.0%');
       expect(shadow?.querySelectorAll('.dpg-viewer-row').length).toBe(2);
+
+      // Verify clean avatar image rendering (no referrerpolicy or crossorigin)
+      const avatarImg = shadow?.querySelector<HTMLImageElement>('.dpg-avatar-img');
+      expect(avatarImg).not.toBeNull();
+      expect(avatarImg?.getAttribute('referrerpolicy')).toBeNull();
+      expect(avatarImg?.getAttribute('crossorigin')).toBeNull();
+    });
+
+    it('displays "Slide Pertama (0%)" on first slide or single slide', () => {
+      const controller = mountStorySidebar();
+      expect(controller).not.toBeNull();
+      if (!controller) return;
+
+      controller.updateStoryMeta({
+        accountId: 'user_owner',
+        mediaId: 'm_first',
+        takenAt: Date.now(),
+        slideIndex: 0,
+        slideCount: 3,
+      });
+
+      const mockAnalytics: AnalyticsResult = {
+        mediaId: 'm_first',
+        coverage: 1,
+        coverageStatus: 'ok',
+        totalViews: { value: 130, status: 'ok', isEstimate: false },
+        nonFollowers: { count: 10, percentage: 7.7, status: 'ok' },
+        likers: { count: 25, percentage: 19.2, status: 'ok' },
+        dropOff: { rate: null, status: 'unavailable', isEstimate: false },
+        timingBuckets: [],
+        tabs: {
+          all: [],
+          nonFollowers: [],
+          likers: [],
+          unviewed: [],
+        },
+      };
+
+      controller.updateAnalytics(mockAnalytics);
+      const shadow = document.querySelector(STORY_SIDEBAR_TAG)?.shadowRoot;
+      expect(shadow?.querySelector('#val-dropoff')?.textContent).toBe('Slide Pertama (0%)');
     });
 
     it('toggles collapse state properly', () => {
@@ -190,6 +231,56 @@ describe('Phase 1 - Story Sidebar & Foundation Utilities', () => {
 
       controller.toggleCollapse();
       expect(root?.classList.contains('collapsed')).toBe(false);
+    });
+
+    it('resolves active user ID via zero-network waterfall and updates button to X Followers Tersinkron without calling web_profile_info', async () => {
+      document.cookie = 'ds_user_id=888999; path=/';
+      const mockStorage: Record<string, unknown> = {};
+      vi.stubGlobal('chrome', {
+        storage: {
+          local: {
+            get: vi.fn((key: string) => Promise.resolve({ [key]: mockStorage[key] })),
+            set: vi.fn((obj: Record<string, unknown>) => {
+              Object.assign(mockStorage, obj);
+              return Promise.resolve();
+            }),
+          },
+        },
+      });
+
+      const fetchSpy = vi.fn().mockImplementation((url: string) => {
+        expect(url).not.toContain('web_profile_info');
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              status: 'ok',
+              users: [
+                { pk: '101', username: 'user_101', full_name: 'User 101' },
+                { pk: '102', username: 'user_102', full_name: 'User 102' },
+              ],
+              next_max_id: null,
+            }),
+        });
+      });
+      vi.stubGlobal('fetch', fetchSpy);
+
+      const controller = mountStorySidebar();
+      expect(controller).not.toBeNull();
+      controller?.setState('ready');
+
+      await controller?.handleFollowerSync();
+
+      const shadow = document.querySelector(STORY_SIDEBAR_TAG)?.shadowRoot;
+      const label = shadow?.querySelector('.dpg-sync-label');
+      expect(label?.textContent).toBe('2 Followers Tersinkron');
+
+      // Verify fetch called the friendships followers endpoint directly with 888999
+      expect(fetchSpy).toHaveBeenCalledWith(
+        expect.stringContaining('/api/v1/friendships/888999/followers/'),
+        expect.anything()
+      );
     });
   });
 

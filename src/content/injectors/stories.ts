@@ -1,6 +1,7 @@
 /**
  * Downplaygram Stories Player Injector
- * Injects a native-styled download button and dynamic upward pop-up into the Instagram Stories viewer.
+ * Injects a native-styled download button and dynamic pop-up into Instagram Stories & Highlights
+ * (supports own stories, other users' stories, and highlights).
  */
 
 import {
@@ -8,16 +9,109 @@ import {
   getAllStoriesForUser,
   getStoryOrHighlightContext,
   getAllHighlightMedia,
+  getActiveStoryCard,
   deduplicateMediaItems,
   type HighlightContext,
 } from '../../lib/media-sniffer';
 import { isExtensionContextValid, safeSendMessage } from '../../lib/runtime';
+import { sanitizeName, sanitizeUsername } from '../../lib/sanitizer';
+import { showDownloadToast } from '../../lib/downloader';
 import { iconSpinner, iconSuccess, iconError, iconDownload } from '../../ui/icons';
 import { SYSTEM_FONT_FAMILY, injectGlobalThemeStyles } from '../../ui/theme';
 import { fetchHighlightItems, extractHighlightIdFromUrl } from '../api/instagram';
 
 const STORY_CONTAINER_ID = 'downplaygram-story-container';
 const STORY_BOTTOM_BTN_ID = 'downplaygram-story-bottom-btn';
+
+let activePopupCloser: (() => void) | null = null;
+let isStoryOutsideClickBound = false;
+
+function ensureStoryOutsideClickListener(): void {
+  if (isStoryOutsideClickBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+    return;
+  }
+  isStoryOutsideClickBound = true;
+  document.addEventListener('click', (e) => {
+    const container = document.getElementById(STORY_CONTAINER_ID);
+    if (container && !container.contains(e.target as Node)) {
+      activePopupCloser?.();
+    }
+  });
+}
+
+function findStoryControlAnchor(): { wrapper: HTMLElement; isTopHeader: boolean } | null {
+  const activeCard = getActiveStoryCard();
+  const scope: ParentNode = activeCard || document;
+
+  // Strategy 1: Top-right Story/Highlight control bar (Mute/Pause/More — present on own story, others' stories, and highlights)
+  const allSvgs = Array.from(scope.querySelectorAll<SVGElement>('svg'));
+  const topControlSvg = allSvgs.find((svg) => {
+    const aria = (
+      svg.getAttribute('aria-label') ||
+      svg.closest('button, div[role="button"]')?.getAttribute('aria-label') ||
+      ''
+    ).toLowerCase();
+    const isControl =
+      aria.includes('audio') ||
+      aria.includes('mute') ||
+      aria.includes('sound') ||
+      aria.includes('suara') ||
+      aria.includes('bisukan') ||
+      aria.includes('pause') ||
+      aria.includes('play') ||
+      aria.includes('jeda') ||
+      aria.includes('putar') ||
+      aria.includes('menu') ||
+      aria.includes('more') ||
+      aria.includes('lainnya');
+    if (!isControl) return false;
+
+    const r = svg.getBoundingClientRect();
+    return r.top >= 0 && r.top < 170 && r.width >= 12 && r.width <= 40;
+  });
+
+  if (topControlSvg) {
+    const wrapper =
+      topControlSvg.closest<HTMLElement>('div[role="button"], button') ||
+      topControlSvg.parentElement;
+    if (wrapper && wrapper.parentElement) {
+      return { wrapper, isTopHeader: true };
+    }
+  }
+
+  // Strategy 2: Bottom action bar (explicit Like/Heart or Share/Send icons only — never bare position matching)
+  const docSvgs = scope === document ? allSvgs : Array.from(document.querySelectorAll<SVGElement>('svg'));
+  const bottomActionSvg = docSvgs.find((svg) => {
+    const aria = (
+      svg.getAttribute('aria-label') ||
+      svg.closest('button, div[role="button"]')?.getAttribute('aria-label') ||
+      ''
+    ).toLowerCase();
+    const isExplicitBottomAction =
+      aria === 'like' ||
+      aria === 'suka' ||
+      aria === 'unlike' ||
+      aria === 'batal suka' ||
+      aria.includes('share') ||
+      aria.includes('bagikan') ||
+      aria.includes('send') ||
+      aria.includes('kirim');
+    if (!isExplicitBottomAction) return false;
+    const r = svg.getBoundingClientRect();
+    return r.top > window.innerHeight - 180 && r.width > 16 && r.width < 40;
+  });
+
+  if (bottomActionSvg) {
+    const wrapper =
+      bottomActionSvg.closest<HTMLElement>('div[role="button"], button') ||
+      bottomActionSvg.parentElement;
+    if (wrapper && wrapper.parentElement) {
+      return { wrapper, isTopHeader: false };
+    }
+  }
+
+  return null;
+}
 
 export function injectStoryButton(): void {
   if (!window.location.pathname.startsWith('/stories/')) {
@@ -27,51 +121,40 @@ export function injectStoryButton(): void {
   }
 
   injectGlobalThemeStyles();
+  ensureStoryOutsideClickListener();
 
-  // Temukan ikon Love di bar bawah
-  const allSvgs = Array.from(document.querySelectorAll<SVGElement>('svg'));
-  const heartSvg = allSvgs.find((svg) => {
-    const aria = (svg.getAttribute('aria-label') || '').toLowerCase();
-    const isLike = aria === 'like' || aria === 'suka';
-    const r = svg.getBoundingClientRect();
-    const isBottom = r.top > window.innerHeight - 180;
-    return (isLike || isBottom) && r.width > 16 && r.width < 40;
-  });
+  const anchor = findStoryControlAnchor();
+  if (!anchor) return;
 
-  if (!heartSvg) return;
+  const { wrapper: actionBtnWrapper, isTopHeader } = anchor;
+  const actionRow = actionBtnWrapper.parentElement;
+  if (!actionRow) return;
 
-  const likeBtnWrapper = heartSvg.closest<HTMLElement>('div[role="button"], button') || heartSvg.parentElement;
-  if (!likeBtnWrapper || !likeBtnWrapper.parentElement) return;
-
-  const bottomActionRow = likeBtnWrapper.parentElement;
-
-  // Cek apakah kontainer sudah terpasang di bar aksi aktif
   const existingContainer = document.getElementById(STORY_CONTAINER_ID);
-  if (existingContainer && bottomActionRow.contains(existingContainer)) {
+  if (existingContainer && actionRow.contains(existingContainer)) {
     return;
   }
   existingContainer?.remove();
   document.getElementById(STORY_BOTTOM_BTN_ID)?.remove();
 
-  // Atur baris aksi agar rapi dan tidak wrap
-  bottomActionRow.style.display = 'flex';
-  bottomActionRow.style.flexDirection = 'row';
-  bottomActionRow.style.alignItems = 'center';
-  bottomActionRow.style.flexWrap = 'nowrap';
-  bottomActionRow.style.gap = '8px';
+  actionRow.style.display = 'flex';
+  actionRow.style.flexDirection = 'row';
+  actionRow.style.alignItems = 'center';
+  actionRow.style.flexWrap = 'nowrap';
+  actionRow.style.gap = isTopHeader ? '6px' : '8px';
 
-  // Buat elemen reply input fleksibel jika ada
-  const replyInputContainer = Array.from(bottomActionRow.children).find(
-    (child) => child !== likeBtnWrapper && child.querySelector('input, textarea, [contenteditable="true"], span')
-  ) as HTMLElement | undefined;
+  if (!isTopHeader) {
+    const replyInputContainer = Array.from(actionRow.children).find(
+      (child) => child !== actionBtnWrapper && child.querySelector('input, textarea, [contenteditable="true"], span')
+    ) as HTMLElement | undefined;
 
-  if (replyInputContainer) {
-    replyInputContainer.style.flex = '1 1 auto';
-    replyInputContainer.style.minWidth = '0';
-    replyInputContainer.style.marginRight = '4px';
+    if (replyInputContainer) {
+      replyInputContainer.style.flex = '1 1 auto';
+      replyInputContainer.style.minWidth = '0';
+      replyInputContainer.style.marginRight = '4px';
+    }
   }
 
-  // 1. Container Pembungkus Relatif
   const container = document.createElement('div');
   container.id = STORY_CONTAINER_ID;
   container.style.cssText = `
@@ -82,7 +165,7 @@ export function injectStoryButton(): void {
     z-index: 50 !important;
   `;
 
-  // 2. Tombol Unduh Utama
+  const iconSize = isTopHeader ? 20 : 24;
   const dlBtn = document.createElement('button');
   dlBtn.id = STORY_BOTTOM_BTN_ID;
   dlBtn.type = 'button';
@@ -95,7 +178,7 @@ export function injectStoryButton(): void {
     background: transparent !important;
     border: none !important;
     cursor: pointer !important;
-    padding: 6px !important;
+    padding: ${isTopHeader ? '4px' : '6px'} !important;
     margin: 0 !important;
     color: #ffffff !important;
     flex-shrink: 0 !important;
@@ -103,38 +186,43 @@ export function injectStoryButton(): void {
     transition: transform 0.15s ease, opacity 0.15s ease !important;
   `;
 
-  dlBtn.innerHTML = iconDownload(24, '#ffffff');
+  dlBtn.innerHTML = iconDownload(iconSize, '#ffffff');
 
-  dlBtn.onmouseenter = () => { dlBtn.style.transform = 'scale(1.15)'; dlBtn.style.opacity = '0.85'; };
-  dlBtn.onmouseleave = () => { dlBtn.style.transform = 'scale(1)'; dlBtn.style.opacity = '1'; };
+  dlBtn.onmouseenter = () => {
+    dlBtn.style.transform = 'scale(1.12)';
+    dlBtn.style.opacity = '0.85';
+  };
+  dlBtn.onmouseleave = () => {
+    dlBtn.style.transform = 'scale(1)';
+    dlBtn.style.opacity = '1';
+  };
 
-  // 3. Pop-Up Menu (Expand ke Atas)
+  const verticalPos = isTopHeader ? 'top: calc(100% + 10px) !important;' : 'bottom: calc(100% + 12px) !important;';
   const popupMenu = document.createElement('div');
   popupMenu.className = 'downplaygram-story-popup';
   popupMenu.style.cssText = `
     position: absolute !important;
-    bottom: calc(100% + 12px) !important;
+    ${verticalPos}
     right: 0 !important;
-    background: var(--dpg-surface, #1b2633) !important;
-    border: 1px solid var(--dpg-border, rgba(49, 91, 140, 0.3)) !important;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25) !important;
+    background: rgba(17, 17, 19, 0.96) !important;
+    border: 1px solid rgba(255, 255, 255, 0.12) !important;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55) !important;
     border-radius: 12px !important;
-    padding: 8px !important;
+    padding: 6px !important;
     display: none;
     flex-direction: column !important;
-    gap: 4px !important;
-    min-width: 220px !important;
+    gap: 2px !important;
+    min-width: 224px !important;
     z-index: 100 !important;
     font-family: ${SYSTEM_FONT_FAMILY} !important;
     backdrop-filter: blur(12px) !important;
     -webkit-backdrop-filter: blur(12px) !important;
-    animation: dpgSlideUp 0.18s cubic-bezier(0.16, 1, 0.3, 1) !important;
   `;
 
-  // Helper buka/tutup pop-up
   const closePopup = () => {
     popupMenu.style.display = 'none';
   };
+  activePopupCloser = closePopup;
 
   dlBtn.onclick = async (e) => {
     e.stopPropagation();
@@ -149,8 +237,8 @@ export function injectStoryButton(): void {
       return;
     }
 
-    // 1. Ekstrak konteks (apakah highlight atau story biasa, beserta username/reelId)
-    const context = getStoryOrHighlightContext();
+    const card = dlBtn.closest<HTMLElement>('section, div[role="dialog"]') || undefined;
+    const context = getStoryOrHighlightContext(card);
     if (context.isHighlight && !context.highlightId) {
       const extractedHlId = extractHighlightIdFromUrl();
       if (extractedHlId) {
@@ -158,7 +246,6 @@ export function injectStoryButton(): void {
       }
     }
 
-    // 2. Dapatkan seluruh media items untuk konteks ini
     let items: any[] = [];
     if (context.isHighlight && context.highlightId) {
       items = await getAllHighlightMedia(context.highlightId, context.username);
@@ -166,10 +253,8 @@ export function injectStoryButton(): void {
       items = await getAllStoriesForUser(context.username);
     }
 
-    // Saring duplikasi agar count presisi
     items = deduplicateMediaItems(items);
 
-    // 3. Evaluasi jumlah media
     if (items.length <= 1) {
       closePopup();
       await handleDownloadCurrentStory(dlBtn);
@@ -179,17 +264,10 @@ export function injectStoryButton(): void {
     }
   };
 
-  // Tutup jika klik di area luar
-  document.addEventListener('click', (e) => {
-    if (!container.contains(e.target as Node)) {
-      closePopup();
-    }
-  });
-
   container.appendChild(dlBtn);
   container.appendChild(popupMenu);
 
-  likeBtnWrapper.parentElement.insertBefore(container, likeBtnWrapper);
+  actionRow.insertBefore(container, actionBtnWrapper);
 }
 
 function getOptionStyle(): string {
@@ -200,9 +278,9 @@ function getOptionStyle(): string {
     width: 100% !important;
     background: transparent !important;
     border: none !important;
-    color: var(--dpg-text-primary, #F5EBDD) !important;
+    color: #fafafa !important;
     font-family: ${SYSTEM_FONT_FAMILY} !important;
-    padding: 10px 12px !important;
+    padding: 9px 11px !important;
     border-radius: 8px !important;
     cursor: pointer !important;
     font-size: 13px !important;
@@ -221,11 +299,10 @@ export async function handleDownloadAllHighlight(highlightId: string): Promise<v
   try {
     const items = await fetchHighlightItems(highlightId);
     if (!items || items.length === 0) {
-      alert('Tidak ada media yang ditemukan dalam highlight ini.');
+      showDownloadToast('Tidak ada media yang ditemukan dalam highlight ini.', 'error');
       return;
     }
 
-    // Ekstraksi URL media dengan resolusi tertinggi (video / image)
     const mediaUrls: { url: string; filename: string }[] = [];
 
     items.forEach((item: any, index: number) => {
@@ -236,7 +313,9 @@ export async function handleDownloadAllHighlight(highlightId: string): Promise<v
         const validVids = item.video_versions.filter(
           (v: any) => v?.url && !v.url.includes('dashinit') && !v.url.includes('_audio_dashinit')
         );
-        validVids.sort((a: any, b: any) => ((b.width || 0) * (b.height || 0)) - ((a.width || 0) * (a.height || 0)));
+        validVids.sort(
+          (a: any, b: any) => (b.width || 0) * (b.height || 0) - (a.width || 0) * (a.height || 0)
+        );
         directUrl = validVids[0]?.url || item.video_versions[0]?.url || '';
       } else if (item.image_versions2?.candidates?.length) {
         directUrl = item.image_versions2.candidates[0].url;
@@ -245,18 +324,19 @@ export async function handleDownloadAllHighlight(highlightId: string): Promise<v
       if (!directUrl) return;
 
       const ext = isVideo ? 'mp4' : 'jpg';
-      const username = item.user?.username || 'instagram_user';
-      const filename = `Downplaygram/${username}/Highlights/${highlightId}_${index + 1}_${item.pk}.${ext}`;
+      const safeUser = sanitizeUsername(item.user?.username || 'instagram_user');
+      const safeHlId = sanitizeName(highlightId, 'highlight');
+      const safePk = sanitizeName(String(item.pk || item.id || index), String(index));
+      const filename = `Downplaygram/${safeUser}/Highlights/${safeHlId}_${index + 1}_${safePk}.${ext}`;
 
       mediaUrls.push({ url: directUrl, filename });
     });
 
     if (mediaUrls.length === 0) {
-      alert('Tidak ada media yang dapat diunduh.');
+      showDownloadToast('Tidak ada media highlight yang dapat diunduh.', 'error');
       return;
     }
 
-    // Kirim batch download ke background
     if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
       chrome.runtime.sendMessage({
         action: 'DOWNLOAD_BATCH',
@@ -265,7 +345,7 @@ export async function handleDownloadAllHighlight(highlightId: string): Promise<v
     }
   } catch (error: any) {
     console.error('[Downplaygram] Error fetching highlight media:', error);
-    alert(`Gagal mengunduh sorotan: ${error.message}`);
+    showDownloadToast(`Gagal mengunduh sorotan: ${error.message}`, 'error');
   }
 }
 
@@ -284,47 +364,54 @@ function renderHighlightOrStoryPopup(
   const typeLabel = context.isHighlight ? 'highlight' : 'story';
   const folder = context.isHighlight ? 'highlights' : 'stories';
 
-  // Opsi 1: Unduh Slide Aktif
   const btnCurrent = document.createElement('button');
   btnCurrent.type = 'button';
   btnCurrent.style.cssText = getOptionStyle();
   btnCurrent.innerHTML = `
-    <div style="display: flex; align-items: center; gap: 10px; width: 100%; color: var(--dpg-text-primary, #F5EBDD); font-family: ${SYSTEM_FONT_FAMILY};">
+    <div style="display: flex; align-items: center; gap: 10px; width: 100%; color: #fafafa; font-family: ${SYSTEM_FONT_FAMILY};">
       ${iconDownload(18, 'currentColor')}
       <span style="font-size: 13px; font-weight: 500; line-height: 1;">Unduh ${typeLabel} ini</span>
     </div>
   `;
-  btnCurrent.onmouseenter = () => { btnCurrent.style.background = 'rgba(49, 91, 140, 0.25)'; };
-  btnCurrent.onmouseleave = () => { btnCurrent.style.background = 'transparent'; };
+  btnCurrent.onmouseenter = () => {
+    btnCurrent.style.background = 'rgba(91, 142, 199, 0.22)';
+  };
+  btnCurrent.onmouseleave = () => {
+    btnCurrent.style.background = 'transparent';
+  };
   btnCurrent.onclick = async (e) => {
     e.stopPropagation();
     onClose();
     await handleDownloadCurrentStory(btn);
   };
 
-  // Opsi 2: Unduh Semua Slide Sekaligus
   const btnAll = document.createElement('button');
   btnAll.type = 'button';
   btnAll.style.cssText = getOptionStyle();
   btnAll.innerHTML = `
-    <div style="display: flex; align-items: center; gap: 10px; width: 100%; color: var(--dpg-text-primary, #F5EBDD); font-family: ${SYSTEM_FONT_FAMILY};">
+    <div style="display: flex; align-items: center; gap: 10px; width: 100%; color: #fafafa; font-family: ${SYSTEM_FONT_FAMILY};">
       ${iconDownload(18, 'currentColor')}
       <span style="font-size: 13px; font-weight: 500; line-height: 1;">Unduh semua (${totalCount} ${typeLabel})</span>
     </div>
   `;
-  btnAll.onmouseenter = () => { btnAll.style.background = 'rgba(49, 91, 140, 0.25)'; };
-  btnAll.onmouseleave = () => { btnAll.style.background = 'transparent'; };
+  btnAll.onmouseenter = () => {
+    btnAll.style.background = 'rgba(91, 142, 199, 0.22)';
+  };
+  btnAll.onmouseleave = () => {
+    btnAll.style.background = 'transparent';
+  };
   btnAll.onclick = async (e) => {
     e.stopPropagation();
     onClose();
-    if (context.isHighlight) {
+    const resolvedUsername = items[0]?.username || context.username;
+    if (context.isHighlight && items.length === 0) {
       const hlId = context.highlightId || extractHighlightIdFromUrl();
       if (hlId) {
         await handleDownloadAllHighlight(hlId);
         return;
       }
     }
-    await handleBatchDownload(btn, context.username, items, folder);
+    await handleBatchDownload(btn, resolvedUsername, items, folder);
   };
 
   popup.appendChild(btnCurrent);
@@ -335,7 +422,9 @@ function renderHighlightOrStoryPopup(
 export async function handleDownloadCurrentStory(btn: HTMLButtonElement): Promise<void> {
   if (!isExtensionContextValid()) {
     btn.innerHTML = `<span style="font-size: 11px; padding: 2px 4px; background: rgba(255,0,0,0.8); border-radius: 4px;">Refresh Tab (F5)</span>`;
-    setTimeout(() => { window.location.reload(); }, 1500);
+    setTimeout(() => {
+      window.location.reload();
+    }, 1500);
     return;
   }
 
@@ -346,7 +435,6 @@ export async function handleDownloadCurrentStory(btn: HTMLButtonElement): Promis
   try {
     let media = await extractActiveStoryMediaStrict(btn);
 
-    // Jika belum langsung siap, tunggu 300ms sekali lagi untuk sinkronisasi DOM bridge
     if (!media) {
       await new Promise((r) => setTimeout(r, 300));
       media = await extractActiveStoryMediaStrict(btn);
@@ -354,32 +442,55 @@ export async function handleDownloadCurrentStory(btn: HTMLButtonElement): Promis
 
     if (!media || !media.url) {
       btn.innerHTML = iconError(18, '#ef4444');
-      setTimeout(() => { btn.innerHTML = origHtml; btn.disabled = false; }, 1500);
+      showDownloadToast('Media story tidak ditemukan. Tunggu sebentar lalu coba lagi.', 'error');
+      setTimeout(() => {
+        btn.innerHTML = origHtml;
+        btn.disabled = false;
+      }, 1500);
       return;
     }
 
-    const card = btn.closest<HTMLElement>('section, div[role="dialog"]') || document.body;
+    const card = btn.closest?.<HTMLElement>('section, div[role="dialog"]') || document.body;
     const context = getStoryOrHighlightContext(card);
     const folder = context.isHighlight ? 'highlights' : 'stories';
     const prefix = context.isHighlight ? 'highlight' : 'story';
-    const username = media.username || context.username || 'instagram_user';
+    const rawUser = media.username || context.username || 'instagram_user';
+    const safeUser = sanitizeUsername(rawUser === 'instagram_user' ? 'instagram_user' : rawUser);
+    const filename = `Downplaygram/${safeUser}/${folder}/${prefix}_${Date.now()}.${media.ext}`;
 
-    await safeSendMessage({
+    const res = await safeSendMessage<{ success?: boolean; error?: string }>({
       action: 'DOWNLOAD_MEDIA',
       payload: {
         url: media.url,
-        filename: `Downplaygram/${username}/${folder}/${prefix}_${Date.now()}.${media.ext}`,
+        filename,
+        filepath: filename,
       },
     });
 
+    if (res && res.success === false) {
+      btn.innerHTML = iconError(18, '#ef4444');
+      showDownloadToast(`Gagal mengunduh story: ${res.error || 'Error Chrome downloads'}`, 'error');
+      setTimeout(() => {
+        btn.innerHTML = origHtml;
+        btn.disabled = false;
+      }, 1500);
+      return;
+    }
+
     btn.innerHTML = iconSuccess(18, '#22c55e');
-    setTimeout(() => { btn.innerHTML = origHtml; btn.disabled = false; }, 1500);
+    setTimeout(() => {
+      btn.innerHTML = origHtml;
+      btn.disabled = false;
+    }, 1500);
   } catch (error: any) {
     if (error?.message?.includes('Extension context invalidated')) {
       btn.innerHTML = `<span style="font-size: 11px; padding: 2px 4px; background: rgba(255,0,0,0.8); border-radius: 4px;">Refresh Tab</span>`;
     } else {
-      btn.innerHTML = origHtml;
-      btn.disabled = false;
+      btn.innerHTML = iconError(18, '#ef4444');
+      setTimeout(() => {
+        btn.innerHTML = origHtml;
+        btn.disabled = false;
+      }, 1500);
     }
   }
 }
@@ -393,14 +504,15 @@ export async function handleBatchDownload(
 ): Promise<void> {
   if (!isExtensionContextValid()) {
     btn.innerHTML = `<span style="font-size: 11px; padding: 2px 4px; background: rgba(255,0,0,0.8); border-radius: 4px;">Refresh Tab (F5)</span>`;
-    setTimeout(() => { window.location.reload(); }, 1500);
+    setTimeout(() => {
+      window.location.reload();
+    }, 1500);
     return;
   }
 
   const origHtml = btn.innerHTML;
   btn.disabled = true;
 
-  // Jika data items belum lengkap, ambil ulang
   let targetItems = items;
   if (!targetItems || targetItems.length === 0) {
     btn.innerHTML = `
@@ -409,7 +521,7 @@ export async function handleBatchDownload(
         <span style="font-size: 11px; font-weight: 500;">Menyiapkan...</span>
       </div>
     `;
-    const card = btn.closest<HTMLElement>('section, div[role="dialog"]') || document.body;
+    const card = btn.closest?.<HTMLElement>('section, div[role="dialog"]') || document.body;
     const context = getStoryOrHighlightContext(card);
     if (context.isHighlight && context.highlightId) {
       targetItems = await getAllHighlightMedia(context.highlightId, username);
@@ -422,16 +534,26 @@ export async function handleBatchDownload(
 
   if (!targetItems || targetItems.length === 0) {
     btn.innerHTML = iconError(18, '#ef4444');
-    setTimeout(() => { btn.innerHTML = origHtml; btn.disabled = false; }, 1500);
+    showDownloadToast('Tidak ada slide yang dapat diunduh.', 'error');
+    setTimeout(() => {
+      btn.innerHTML = origHtml;
+      btn.disabled = false;
+    }, 1500);
     return;
   }
 
   const timestamp = Date.now();
   const total = targetItems.length;
+  const safeUser = sanitizeUsername(username || 'instagram_user');
+  let successful = 0;
+  let failed = 0;
 
   for (let i = 0; i < total; i++) {
     const item = targetItems[i];
-    if (!item?.url) continue;
+    if (!item?.url) {
+      failed++;
+      continue;
+    }
 
     btn.innerHTML = `
       <div style="display: inline-flex; align-items: center; gap: 6px;">
@@ -440,23 +562,44 @@ export async function handleBatchDownload(
       </div>
     `;
 
-    await safeSendMessage({
+    const itemFile = `Downplaygram/${safeUser}/${folder}/batch_${timestamp}_${i + 1}.${item.ext}`;
+    const res = await safeSendMessage<{ success?: boolean; error?: string }>({
       action: 'DOWNLOAD_MEDIA',
       payload: {
         url: item.url,
-        filename: `Downplaygram/${username}/${folder}/batch_${timestamp}_${i + 1}.${item.ext}`,
+        filename: itemFile,
+        filepath: itemFile,
       },
     });
 
-    // Jeda 400ms antar-file untuk stabilitas download Chrome
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    if (res && res.success === false) {
+      failed++;
+    } else if (res) {
+      successful++;
+    } else {
+      failed++;
+    }
+
+    if (i < total - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
   }
 
-  btn.innerHTML = iconSuccess(18, '#22c55e');
-  setTimeout(() => { btn.innerHTML = origHtml; btn.disabled = false; }, 2000);
+  if (successful === 0 && failed > 0) {
+    btn.innerHTML = iconError(18, '#ef4444');
+    showDownloadToast(`Gagal mengunduh semua ${total} item.`, 'error');
+  } else {
+    btn.innerHTML = iconSuccess(18, '#22c55e');
+    if (failed > 0) {
+      showDownloadToast(`${successful} berhasil, ${failed} gagal diunduh.`, 'info');
+    }
+  }
+
+  setTimeout(() => {
+    btn.innerHTML = origHtml;
+    btn.disabled = false;
+  }, 2000);
 }
 
-// Alias untuk backward compatibility
 export const handleDownloadAllUserStories = (btn: HTMLButtonElement, username: string, stories: any[]) =>
   handleBatchDownload(btn, username, stories, 'stories');
-

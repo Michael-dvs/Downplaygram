@@ -107,7 +107,7 @@ describe('Phase 5 - Dashboard Visualization & DOM Security', () => {
       // Switch to Belum (unviewed) tab
       const unviewedTab = shadow?.querySelector<HTMLButtonElement>('.dpg-tab-btn[data-tab="unviewed"]');
       unviewedTab?.click();
-      expect(shadow?.querySelector('.dpg-list-empty')?.textContent).toContain('[DATA BELUM TERSEDIA]');
+      expect(shadow?.querySelector('.dpg-list-empty')?.textContent).toContain('Sinkronkan followers');
     });
   });
 

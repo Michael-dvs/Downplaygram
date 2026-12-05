@@ -90,6 +90,52 @@ describe('Phase 3 - Passive Data Pipeline & Parsers', () => {
       expect(parsed.viewers.length).toBe(0);
     });
 
+    it('parses nested user objects and reactions for has_liked accurately', () => {
+      const payload = {
+        status: 'ok',
+        users: [
+          {
+            user: {
+              pk: '9001',
+              username: 'nested_liker',
+              full_name: 'Nested Liker',
+              profile_pic_url: 'https://fbcdn.net/nested.jpg',
+              has_liked: true,
+            },
+          },
+          {
+            user: {
+              pk: '9002',
+              username: 'reaction_liker',
+            },
+            reaction_type: 'like',
+          },
+          {
+            pk: '9003',
+            username: 'story_reaction_liker',
+            story_reaction: 'like',
+          },
+        ],
+      };
+
+      const parsed = parseViewerListPayload(payload, '/api/v1/media/999/list_reel_media_viewer/');
+      expect(parsed).not.toBeNull();
+      if (!parsed) return;
+
+      expect(parsed.viewers.length).toBe(3);
+      expect(parsed.viewers[0]!.id).toBe('9001');
+      expect(parsed.viewers[0]!.username).toBe('nested_liker');
+      expect(parsed.viewers[0]!.fullName).toBe('Nested Liker');
+      expect(parsed.viewers[0]!.avatarUrl).toBe('https://fbcdn.net/nested.jpg');
+      expect(parsed.viewers[0]!.hasLiked).toBe(true);
+
+      expect(parsed.viewers[1]!.id).toBe('9002');
+      expect(parsed.viewers[1]!.hasLiked).toBe(true);
+
+      expect(parsed.viewers[2]!.id).toBe('9003');
+      expect(parsed.viewers[2]!.hasLiked).toBe(true);
+    });
+
     it('handles huge lists of 2,000 items efficiently', () => {
       const hugeUsers = Array.from({ length: 2000 }, (_, i) => ({
         pk: `user_${i}`,

@@ -1,8 +1,8 @@
 /**
  * Downplaygram Story Analytics & Viewer Intelligence Panel
- * Docked Open Shadow DOM Web Component on instagram.com/stories/*
- * 
- * Strict Guardrails:
+ * Docked Open Shadow DOM Web Component mounted strictly on the logged-in user's own stories.
+ *
+ * Guardrails:
  * - CSP compliant: zero external fonts, scripts, CDNs, or stylesheets.
  * - DOM Isolation: mounts strictly on document.body, never touches IG React tree.
  * - XSS Prevention: textContent / setAttribute for all dynamic strings.
@@ -20,7 +20,6 @@ import {
   iconUserMinus,
   iconTrendingDown,
   iconSearch,
-  iconClose,
   iconAlertTriangle,
   iconInfo,
   iconBadgeCheck,
@@ -29,14 +28,15 @@ import {
 import {
   getCachedFollowers,
   syncFollowers,
+  getActiveUserId,
+  getActiveUserIdAsync,
   type CachedFollowersData,
 } from '../services/followerSync';
 import {
-  resolveActiveAccount,
   resolveActiveUserId,
-  setActiveAccountFromPayload,
 } from '../content/story-analytics/account-resolver';
 import { computeStoryAnalytics, type FollowerCache } from '../analytics/storyAnalytics';
+import { SYSTEM_FONT_FAMILY } from './theme';
 import type {
   SidebarState,
   ViewerTab,
@@ -53,11 +53,11 @@ function formatRelativeTime(epochMs: number): { relative: string; absolute: stri
   const absolute = new Date(epochMs).toLocaleString();
   if (diffSec < 60) return { relative: 'baru saja', absolute };
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return { relative: `${diffMin}m lalu`, absolute };
+  if (diffMin < 60) return { relative: `${diffMin}m`, absolute };
   const diffHours = Math.floor(diffMin / 60);
-  if (diffHours < 24) return { relative: `${diffHours}j lalu`, absolute };
+  if (diffHours < 24) return { relative: `${diffHours}j`, absolute };
   const diffDays = Math.floor(diffHours / 24);
-  return { relative: `${diffDays}h lalu`, absolute };
+  return { relative: `${diffDays}h`, absolute };
 }
 
 export class StorySidebarController {
@@ -73,10 +73,14 @@ export class StorySidebarController {
   private followerCache: FollowerCache | null = null;
   private isSyncingFollowers = false;
   private syncProgressText = '';
+  private previousSlideTotals: number[] = [];
   private killSwitch: KillSwitch;
   private abortController: AbortController | null = null;
   private eventCleanupFns: Array<() => void> = [];
   private searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeScrollContainer: Element | null = null;
+  private activeScrollHandler: (() => void) | null = null;
+  private currentFilteredList: StoryViewer[] = [];
 
   constructor(hostElement: HTMLElement) {
     this.host = hostElement;
@@ -111,9 +115,7 @@ export class StorySidebarController {
           this.updateCollapsedClass();
         }
       }
-    } catch {
-      // Degrade to memory preference
-    }
+    } catch {}
   }
 
   private async saveCollapsedPreference(collapsed: boolean): Promise<void> {
@@ -123,16 +125,9 @@ export class StorySidebarController {
       if (typeof chrome !== 'undefined' && chrome?.storage?.local?.set) {
         await chrome.storage.local.set({ [STORAGE_KEY_PREFS]: collapsed });
       }
-    } catch {
-      // In-memory fallback
-    }
+    } catch {}
   }
 
-  /**
-   * Guardrail B: Event Isolation
-   * Stop propagation of keyboard & wheel events originating within sidebar
-   * to prevent Instagram story player hotkeys (space, M, Esc, arrows) from firing.
-   */
   private attachIsolationListeners(): void {
     const isolateEvent = (e: Event) => {
       e.stopPropagation();
@@ -150,7 +145,6 @@ export class StorySidebarController {
       }
     });
 
-    // Isolate list wheel event to prevent background story scrolling
     const onWheel = (e: Event) => {
       e.stopPropagation();
     };
@@ -179,6 +173,19 @@ export class StorySidebarController {
     this.updateHeaderDOM();
   }
 
+  public resetForSlide(meta: StoryMeta | null): void {
+    this.currentMeta = meta;
+    this.currentSnapshot = null;
+    this.currentAnalytics = null;
+    this.previousSlideTotals = [];
+    this.searchQuery = '';
+    this.currentTab = 'all';
+    if (!this.killSwitch.isDisabled()) {
+      this.state = 'idle';
+    }
+    this.render();
+  }
+
   public updateAnalytics(data: AnalyticsResult | null): void {
     this.currentAnalytics = data;
     if (data) {
@@ -199,15 +206,24 @@ export class StorySidebarController {
     }
     if (toggleBtn) {
       toggleBtn.setAttribute('aria-expanded', String(!this.isCollapsed));
+      toggleBtn.setAttribute(
+        'aria-label',
+        this.isCollapsed ? STRINGS.EXPAND_PANEL : STRINGS.COLLAPSE_PANEL
+      );
       const iconSpan = toggleBtn.querySelector('.dpg-toggle-icon');
       if (iconSpan) {
         iconSpan.innerHTML = this.isCollapsed
-          ? iconChevronLeft(14, '#ffffff')
-          : iconChevronRight(14, '#ffffff');
+          ? iconChevronLeft(14, 'currentColor')
+          : iconChevronRight(14, 'currentColor');
       }
       const labelSpan = toggleBtn.querySelector('.dpg-toggle-label');
       if (labelSpan) {
-        labelSpan.textContent = this.isCollapsed ? STRINGS.TITLE : '';
+        const count = this.currentAnalytics?.totalViews.value;
+        labelSpan.textContent = this.isCollapsed
+          ? count !== null && count !== undefined
+            ? `${STRINGS.TITLE_COMPACT} (${count.toLocaleString()})`
+            : STRINGS.TITLE_COMPACT
+          : '';
       }
     }
   }
@@ -225,6 +241,10 @@ export class StorySidebarController {
 
   private handleSearchInput(query: string): void {
     this.searchQuery = query.trim().toLowerCase();
+    const clearBtn = this.shadow.querySelector<HTMLButtonElement>('#dpg-search-clear');
+    if (clearBtn) {
+      clearBtn.style.display = this.searchQuery ? 'flex' : 'none';
+    }
     if (this.searchDebounceTimer) {
       clearTimeout(this.searchDebounceTimer);
     }
@@ -235,16 +255,16 @@ export class StorySidebarController {
 
   private async loadInitialFollowerCache(): Promise<void> {
     try {
-      const activeUserId = resolveActiveUserId();
-      if (activeUserId) {
-        const cached = await getCachedFollowers(activeUserId);
-        if (cached && Array.isArray(cached.followers)) {
-          this.setFollowerCacheFromData(cached);
-          if (this.currentSnapshot) {
-            this.recomputeAnalytics();
-          }
-          this.updateSyncButtonDOM();
+      const activeUserId = resolveActiveUserId() || getActiveUserId() || (await getActiveUserIdAsync());
+      if (!activeUserId) return;
+
+      const cached: CachedFollowersData | null = await getCachedFollowers(activeUserId);
+      if (cached && Array.isArray(cached.followers)) {
+        this.setFollowerCacheFromData(cached);
+        if (this.currentSnapshot) {
+          this.recomputeAnalytics();
         }
+        this.updateSyncButtonDOM();
       }
     } catch (err) {
       console.warn('[Downplaygram] Error loading initial follower cache:', err);
@@ -278,6 +298,13 @@ export class StorySidebarController {
     return this.currentSnapshot;
   }
 
+  public setPreviousSlideTotals(totals: number[]): void {
+    this.previousSlideTotals = totals;
+    if (this.currentSnapshot) {
+      this.recomputeAnalytics();
+    }
+  }
+
   public getFollowerCache(): FollowerCache | null {
     return this.followerCache;
   }
@@ -295,43 +322,18 @@ export class StorySidebarController {
     const analytics = computeStoryAnalytics(
       this.currentSnapshot,
       this.followerCache,
-      this.currentMeta
+      this.currentMeta,
+      this.previousSlideTotals
     );
     this.updateAnalytics(analytics);
   }
 
   public async handleFollowerSync(): Promise<void> {
     if (this.isSyncingFollowers) return;
-    const activeAcc = resolveActiveAccount();
-    let userId = activeAcc.id;
 
-    if (!userId && activeAcc.username) {
-      this.syncProgressText = 'Mendeteksi profil…';
-      this.updateSyncButtonDOM();
-      try {
-        const res = await fetch(
-          `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(activeAcc.username)}`,
-          {
-            headers: {
-              'X-IG-App-ID': '936619743392459',
-              'X-ASBD-ID': '129477',
-              'X-Requested-With': 'XMLHttpRequest',
-              Accept: 'application/json',
-            },
-            credentials: 'include',
-          }
-        );
-        if (res.ok) {
-          const pData = await res.json();
-          const fetchedId = pData?.data?.user?.id;
-          if (fetchedId) {
-            userId = String(fetchedId);
-            setActiveAccountFromPayload({ id: userId, username: activeAcc.username });
-          }
-        }
-      } catch {
-        // Fallback
-      }
+    let userId = resolveActiveUserId() || getActiveUserId();
+    if (!userId) {
+      userId = await getActiveUserIdAsync();
     }
 
     if (!userId) {
@@ -347,17 +349,17 @@ export class StorySidebarController {
     try {
       const result = await syncFollowers(userId, {
         onProgress: (loaded, total) => {
-          this.syncProgressText = total
-            ? `Menyinkronkan: ${loaded}/${total}…`
-            : `Menyinkronkan: ${loaded}…`;
+          this.syncProgressText = total ? `${loaded}/${total}` : `${loaded} akun`;
           this.updateSyncButtonDOM();
         },
       });
 
       this.setFollowerCacheFromData(result);
-      this.syncProgressText = `Tersinkron (${result.followers.length})`;
+      this.syncProgressText = 'Tersinkron';
       if (this.currentSnapshot) {
         this.recomputeAnalytics();
+      } else {
+        this.render();
       }
     } catch (err) {
       this.syncProgressText = String((err as Error)?.message || 'Gagal sinkron');
@@ -372,20 +374,20 @@ export class StorySidebarController {
       return 'Menyinkronkan…';
     }
     if (this.followerCache && this.followerCache.ids.size > 0) {
-      return `Sinkronkan Followers (${this.followerCache.ids.size})`;
+      return `${this.followerCache.ids.size} Followers Tersinkron`;
     }
-    return 'Sinkronkan Followers';
+    return STRINGS.SYNC_FOLLOWERS;
   }
 
   private updateSyncButtonDOM(): void {
-    const btn = this.shadow.querySelector<HTMLButtonElement>('#dpg-sync-followers-btn');
+    const btns = this.shadow.querySelectorAll<HTMLButtonElement>('#dpg-sync-followers-btn, #dpg-idle-sync-btn');
+    btns.forEach((btn) => {
+      btn.disabled = this.isSyncingFollowers;
+    });
     const label = this.shadow.querySelector('.dpg-sync-label');
     const icon = this.shadow.querySelector('.dpg-sync-icon');
     const status = this.shadow.querySelector('.dpg-sync-status');
 
-    if (btn) {
-      btn.disabled = this.isSyncingFollowers;
-    }
     if (label) {
       label.textContent = this.getSyncButtonLabel();
     }
@@ -397,31 +399,35 @@ export class StorySidebarController {
     }
   }
 
-  /**
-   * Main Render Pipeline
-   */
   private render(): void {
     try {
+      const collapsedCount = this.currentAnalytics?.totalViews.value;
+      const collapsedLabel = this.isCollapsed
+        ? collapsedCount !== null && collapsedCount !== undefined
+          ? `${STRINGS.TITLE_COMPACT} (${collapsedCount.toLocaleString()})`
+          : STRINGS.TITLE_COMPACT
+        : '';
+
       this.shadow.innerHTML = `
-        <style>
-          ${this.getStyles()}
-        </style>
-        <div class="dpg-sidebar-root ${this.isCollapsed ? 'collapsed' : ''}" role="region" aria-label="Story Analytics">
+        <style>${this.getStyles()}</style>
+        <div class="dpg-sidebar-root ${this.isCollapsed ? 'collapsed' : ''}" role="region" aria-label="Statistik Story">
           <button class="dpg-toggle-handle" type="button" aria-expanded="${!this.isCollapsed}" aria-label="${
             this.isCollapsed ? STRINGS.EXPAND_PANEL : STRINGS.COLLAPSE_PANEL
-          }">
+          }" title="${this.isCollapsed ? STRINGS.EXPAND_PANEL : STRINGS.COLLAPSE_PANEL}">
             <span class="dpg-toggle-icon">${
-              this.isCollapsed ? iconChevronLeft(14, '#ffffff') : iconChevronRight(14, '#ffffff')
+              this.isCollapsed ? iconChevronLeft(14, 'currentColor') : iconChevronRight(14, 'currentColor')
             }</span>
-            <span class="dpg-toggle-label">${this.isCollapsed ? STRINGS.TITLE : ''}</span>
+            <span class="dpg-toggle-label">${collapsedLabel}</span>
           </button>
-          
+
           <div class="dpg-sidebar-card">
             <header class="dpg-header">
               <div class="dpg-header-left">
                 <span class="dpg-title">${STRINGS.TITLE}</span>
-                <span class="dpg-slide-counter"></span>
-                <span class="dpg-story-time"></span>
+                <span class="dpg-meta-row">
+                  <span class="dpg-slide-counter"></span>
+                  <span class="dpg-story-time"></span>
+                </span>
               </div>
               <div class="dpg-header-right">
                 <span class="dpg-coverage-badge"></span>
@@ -452,8 +458,16 @@ export class StorySidebarController {
       case 'idle':
         return `
           <div class="dpg-state-container">
-            <div class="dpg-state-icon">${iconInfo(28, '#38bdf8')}</div>
+            <div class="dpg-state-icon">${iconEye(24, '#5b8ec7')}</div>
+            <p class="dpg-state-title">Siap Memantau Penonton</p>
             <p class="dpg-state-text">${STRINGS.HINT_OPEN_VIEWERS}</p>
+            <div class="dpg-idle-sync-wrap">
+              <button type="button" class="dpg-sync-btn" id="dpg-idle-sync-btn" ${this.isSyncingFollowers ? 'disabled' : ''}>
+                <span class="dpg-sync-icon ${this.isSyncingFollowers ? 'spinning' : ''}">${iconRefresh(13, '#5b8ec7')}</span>
+                <span class="dpg-sync-label">${this.getSyncButtonLabel()}</span>
+              </button>
+              <span class="dpg-sync-status">${this.syncProgressText}</span>
+            </div>
           </div>
         `;
       case 'loading':
@@ -466,7 +480,7 @@ export class StorySidebarController {
       case 'unavailable_not_owner':
         return `
           <div class="dpg-state-container">
-            <div class="dpg-state-icon">${iconAlertTriangle(28, '#f59e0b')}</div>
+            <div class="dpg-state-icon">${iconAlertTriangle(24, '#f59e0b')}</div>
             <p class="dpg-state-text">${STRINGS.UNAVAILABLE_NOT_OWNER}</p>
           </div>
         `;
@@ -474,7 +488,7 @@ export class StorySidebarController {
       case 'error':
         return `
           <div class="dpg-state-container">
-            <div class="dpg-state-icon">${iconAlertTriangle(28, '#ef4444')}</div>
+            <div class="dpg-state-icon">${iconAlertTriangle(24, '#ef4444')}</div>
             <p class="dpg-state-text">${STRINGS.ERROR_DISABLED}</p>
           </div>
         `;
@@ -488,97 +502,106 @@ export class StorySidebarController {
     const isPartial = this.state === 'partial';
     return `
       <div class="dpg-dashboard-content">
-        ${
-          isPartial
-            ? `<div class="dpg-partial-banner" role="status">
-                <span class="dpg-banner-icon">${iconInfo(14, '#f59e0b')}</span>
-                <span class="dpg-banner-text">${STRINGS.BADGE_PARTIAL}: ${STRINGS.HINT_OPEN_VIEWERS}</span>
-               </div>`
-            : ''
-        }
+        <!-- Hero Metric: Total Views + Coverage Bar -->
+        <div class="dpg-hero-card" id="card-views">
+          <div class="dpg-hero-top">
+            <div>
+              <div class="dpg-metric-label">${STRINGS.TOTAL_VIEWS}</div>
+              <div class="dpg-hero-value" id="val-views">0</div>
+            </div>
+            <div class="dpg-hero-right">
+              <span class="dpg-metric-sub" id="sub-views"></span>
+            </div>
+          </div>
+          ${
+            isPartial
+              ? `<div class="dpg-partial-banner" role="status">
+                  <span class="dpg-banner-icon">${iconInfo(13, '#f59e0b')}</span>
+                  <span class="dpg-banner-text">Gulir daftar penonton Instagram untuk memuat sisa penonton.</span>
+                </div>`
+              : ''
+          }
+        </div>
+
+        <!-- Secondary 3-Column Metrics Strip -->
+        <div class="dpg-metrics-strip">
+          <div class="dpg-mini-card" id="card-likers">
+            <div class="dpg-mini-label">
+              ${iconHeart(11, '#f43f5e')}
+              <span>${STRINGS.LIKERS}</span>
+            </div>
+            <div class="dpg-mini-val" id="val-likers">0</div>
+            <div class="dpg-mini-sub" id="sub-likers"></div>
+          </div>
+
+          <div class="dpg-mini-card" id="card-nonfollowers">
+            <div class="dpg-mini-label">
+              ${iconUserMinus(11, '#a1a1aa')}
+              <span>${STRINGS.NON_FOLLOWERS}</span>
+            </div>
+            <div class="dpg-mini-val" id="val-nonfollowers">—</div>
+            <div class="dpg-mini-sub" id="sub-nonfollowers"></div>
+          </div>
+
+          <div class="dpg-mini-card" id="card-dropoff">
+            <div class="dpg-mini-label">
+              ${iconTrendingDown(11, '#a1a1aa')}
+              <span>${STRINGS.DROP_OFF}</span>
+            </div>
+            <div class="dpg-mini-val" id="val-dropoff">—</div>
+            <div class="dpg-mini-sub" id="sub-dropoff"></div>
+          </div>
+        </div>
+
+        <!-- Conditional Timing Chart (hidden when API lacks timestamps) -->
+        <div class="dpg-chart-container" id="dpg-timing-chart" style="display: none;" role="img" aria-label="Waktu Melihat Story"></div>
 
         <!-- Follower Baseline Sync Action -->
         <div class="dpg-sync-banner">
-          <button type="button" class="dpg-sync-btn" id="dpg-sync-followers-btn" title="Sinkronkan daftar followers untuk menghitung penonton dan yang belum melihat" ${this.isSyncingFollowers ? 'disabled' : ''}>
-            <span class="dpg-sync-icon ${this.isSyncingFollowers ? 'spinning' : ''}">${iconRefresh(13, '#7dd3fc')}</span>
+          <button type="button" class="dpg-sync-btn" id="dpg-sync-followers-btn" title="Sinkronkan daftar followers untuk menghitung Non-Follower dan Belum Menonton" ${this.isSyncingFollowers ? 'disabled' : ''}>
+            <span class="dpg-sync-icon ${this.isSyncingFollowers ? 'spinning' : ''}">${iconRefresh(12, '#5b8ec7')}</span>
             <span class="dpg-sync-label">${this.getSyncButtonLabel()}</span>
           </button>
           <span class="dpg-sync-status" id="dpg-sync-status">${this.syncProgressText}</span>
         </div>
-        
-        <!-- 2x2 Metric Cards Grid -->
-        <div class="dpg-metrics-grid">
-          <div class="dpg-metric-card" id="card-views">
-            <div class="dpg-metric-header">
-              <span class="dpg-metric-label">${STRINGS.TOTAL_VIEWS}</span>
-              <span class="dpg-metric-icon">${iconEye(14, '#94a3b8')}</span>
-            </div>
-            <div class="dpg-metric-value" id="val-views">-</div>
-            <div class="dpg-metric-sub" id="sub-views"></div>
-          </div>
 
-          <div class="dpg-metric-card" id="card-nonfollowers">
-            <div class="dpg-metric-header">
-              <span class="dpg-metric-label">${STRINGS.NON_FOLLOWERS}</span>
-              <span class="dpg-metric-icon">${iconUserMinus(14, '#94a3b8')}</span>
-            </div>
-            <div class="dpg-metric-value" id="val-nonfollowers">-</div>
-            <div class="dpg-metric-sub" id="sub-nonfollowers"></div>
+        <!-- Search + Copy Toolbar -->
+        <div class="dpg-search-row">
+          <div class="dpg-search-box">
+            <span class="dpg-search-icon">${iconSearch(13, '#71717a')}</span>
+            <input
+              type="text"
+              class="dpg-search-input"
+              placeholder="${STRINGS.SEARCH_PLACEHOLDER}"
+              aria-label="${STRINGS.SEARCH_PLACEHOLDER}"
+              value=""
+            />
+            <button type="button" class="dpg-search-clear" id="dpg-search-clear" title="Bersihkan pencarian" style="display: ${this.searchQuery ? 'flex' : 'none'};">×</button>
           </div>
-
-          <div class="dpg-metric-card" id="card-likers">
-            <div class="dpg-metric-header">
-              <span class="dpg-metric-label">${STRINGS.LIKERS}</span>
-              <span class="dpg-metric-icon">${iconHeart(14, '#f43f5e')}</span>
-            </div>
-            <div class="dpg-metric-value" id="val-likers">-</div>
-            <div class="dpg-metric-sub" id="sub-likers"></div>
-          </div>
-
-          <div class="dpg-metric-card" id="card-dropoff">
-            <div class="dpg-metric-header">
-              <span class="dpg-metric-label">${STRINGS.DROP_OFF}</span>
-              <span class="dpg-metric-icon">${iconTrendingDown(14, '#94a3b8')}</span>
-            </div>
-            <div class="dpg-metric-value" id="val-dropoff">-</div>
-            <div class="dpg-metric-sub" id="sub-dropoff"></div>
-          </div>
+          <button type="button" class="dpg-copy-btn" id="dpg-copy-list-btn" title="Salin semua username di tab ini">Salin</button>
         </div>
 
-        <!-- Mini Visual Chart Area -->
-        <div class="dpg-chart-container" id="dpg-timing-chart" role="img" aria-label="Grafik Distribusi Kecepatan Penonton">
-          <!-- Populated in updateMetricDOM -->
-        </div>
-
-        <!-- Search Bar -->
-        <div class="dpg-search-box">
-          <span class="dpg-search-icon">${iconSearch(14, '#64748b')}</span>
-          <input
-            type="text"
-            class="dpg-search-input"
-            placeholder="${STRINGS.SEARCH_PLACEHOLDER}"
-            aria-label="${STRINGS.SEARCH_PLACEHOLDER}"
-            value=""
-          />
-        </div>
-
-        <!-- Tab Bar -->
+        <!-- Segmented Tab Bar -->
         <div class="dpg-tab-bar" role="tablist" aria-label="Kategori Penonton">
           <button class="dpg-tab-btn ${this.currentTab === 'all' ? 'active' : ''}" type="button" role="tab" data-tab="all" aria-selected="${this.currentTab === 'all'}">
-            ${STRINGS.TAB_ALL} <span class="dpg-tab-count" id="count-all">0</span>
+            <span>${STRINGS.TAB_ALL}</span>
+            <span class="dpg-tab-count" id="count-all">0</span>
           </button>
           <button class="dpg-tab-btn ${this.currentTab === 'nonFollowers' ? 'active' : ''}" type="button" role="tab" data-tab="nonFollowers" aria-selected="${this.currentTab === 'nonFollowers'}">
-            ${STRINGS.TAB_NON_FOLLOWERS} <span class="dpg-tab-count" id="count-nonfollowers">0</span>
+            <span>${STRINGS.TAB_NON_FOLLOWERS}</span>
+            <span class="dpg-tab-count" id="count-nonfollowers">0</span>
           </button>
           <button class="dpg-tab-btn ${this.currentTab === 'likers' ? 'active' : ''}" type="button" role="tab" data-tab="likers" aria-selected="${this.currentTab === 'likers'}">
-            ${STRINGS.TAB_LIKERS} <span class="dpg-tab-count" id="count-likers">0</span>
+            <span>${STRINGS.TAB_LIKERS}</span>
+            <span class="dpg-tab-count" id="count-likers">0</span>
           </button>
           <button class="dpg-tab-btn ${this.currentTab === 'unviewed' ? 'active' : ''}" type="button" role="tab" data-tab="unviewed" aria-selected="${this.currentTab === 'unviewed'}">
-            ${STRINGS.TAB_UNVIEWED} <span class="dpg-tab-count" id="count-unviewed">0</span>
+            <span>${STRINGS.TAB_UNVIEWED}</span>
+            <span class="dpg-tab-count" id="count-unviewed">0</span>
           </button>
         </div>
 
-        <!-- Viewer List Scroll Container -->
+        <!-- Single-Scroll Viewer List Container -->
         <div class="dpg-viewer-list" role="tabpanel" tabindex="0">
           <div class="dpg-viewer-list-inner"></div>
         </div>
@@ -588,18 +611,36 @@ export class StorySidebarController {
 
   private bindDOMEvents(): void {
     const toggleBtn = this.shadow.querySelector('.dpg-toggle-handle');
-    if (toggleBtn) {
-      toggleBtn.addEventListener('click', () => this.toggleCollapse());
-    }
+    toggleBtn?.addEventListener('click', () => this.toggleCollapse());
 
     const searchInput = this.shadow.querySelector<HTMLInputElement>('.dpg-search-input');
     if (searchInput) {
       searchInput.value = this.searchQuery;
       searchInput.addEventListener('input', (e) => {
-        const val = (e.target as HTMLInputElement).value;
-        this.handleSearchInput(val);
+        this.handleSearchInput((e.target as HTMLInputElement).value);
       });
     }
+
+    const clearBtn = this.shadow.querySelector<HTMLButtonElement>('#dpg-search-clear');
+    clearBtn?.addEventListener('click', () => {
+      if (searchInput) searchInput.value = '';
+      this.searchQuery = '';
+      clearBtn.style.display = 'none';
+      this.renderViewerList();
+    });
+
+    const copyBtn = this.shadow.querySelector<HTMLButtonElement>('#dpg-copy-list-btn');
+    copyBtn?.addEventListener('click', async () => {
+      if (this.currentFilteredList.length === 0) return;
+      const text = this.currentFilteredList.map((v) => `@${v.username}`).join('\n');
+      try {
+        await navigator.clipboard?.writeText(text);
+        copyBtn.textContent = 'Tersalin';
+        setTimeout(() => {
+          copyBtn.textContent = 'Salin';
+        }, 1500);
+      } catch {}
+    });
 
     const tabButtons = this.shadow.querySelectorAll<HTMLButtonElement>('.dpg-tab-btn');
     tabButtons.forEach((btn) => {
@@ -611,12 +652,11 @@ export class StorySidebarController {
       });
     });
 
-    const syncBtn = this.shadow.querySelector<HTMLButtonElement>('#dpg-sync-followers-btn');
-    if (syncBtn) {
-      syncBtn.addEventListener('click', () => {
+    this.shadow.querySelectorAll<HTMLButtonElement>('#dpg-sync-followers-btn, #dpg-idle-sync-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
         this.handleFollowerSync();
       });
-    }
+    });
 
     this.updateMetricsDOM();
     this.updateSyncButtonDOM();
@@ -634,14 +674,14 @@ export class StorySidebarController {
           this.currentMeta.slideCount
         );
       } else {
-        counterEl.textContent = this.currentMeta ? STRINGS.DATA_UNAVAILABLE : '';
+        counterEl.textContent = '';
       }
     }
 
     if (timeEl) {
       if (this.currentMeta?.takenAt) {
         const { relative, absolute } = formatRelativeTime(this.currentMeta.takenAt);
-        timeEl.textContent = `• ${relative}`;
+        timeEl.textContent = counterEl?.textContent ? `• ${relative}` : relative;
         timeEl.setAttribute('title', absolute);
       } else {
         timeEl.textContent = '';
@@ -665,52 +705,62 @@ export class StorySidebarController {
 
     const { totalViews, nonFollowers, likers, dropOff, timingBuckets, tabs } = this.currentAnalytics;
 
-    // 1. Total Views
     const valViews = this.shadow.querySelector('#val-views');
     const subViews = this.shadow.querySelector('#sub-views');
     if (valViews) {
-      valViews.textContent = totalViews.value !== null ? totalViews.value.toLocaleString() : STRINGS.DATA_UNAVAILABLE;
+      valViews.textContent = totalViews.value !== null ? totalViews.value.toLocaleString() : '—';
     }
     if (subViews) {
       subViews.textContent = totalViews.isEstimate ? STRINGS.BADGE_ESTIMATE : '';
     }
 
-    // 2. Non-Followers
     const valNonFollowers = this.shadow.querySelector('#val-nonfollowers');
     const subNonFollowers = this.shadow.querySelector('#sub-nonfollowers');
     if (valNonFollowers) {
       valNonFollowers.textContent =
-        nonFollowers.count !== null ? nonFollowers.count.toLocaleString() : STRINGS.DATA_UNAVAILABLE;
+        nonFollowers.status === 'unavailable'
+          ? '—'
+          : nonFollowers.count !== null
+            ? nonFollowers.count.toLocaleString()
+            : '—';
     }
     if (subNonFollowers) {
       subNonFollowers.textContent =
-        nonFollowers.percentage !== null ? `${nonFollowers.percentage.toFixed(1)}%` : '';
+        nonFollowers.percentage !== null
+          ? `${nonFollowers.percentage.toFixed(1)}%`
+          : nonFollowers.status === 'unavailable'
+            ? 'Perlu sinkron'
+            : '';
     }
 
-    // 3. Likers
     const valLikers = this.shadow.querySelector('#val-likers');
     const subLikers = this.shadow.querySelector('#sub-likers');
     if (valLikers) {
-      valLikers.textContent =
-        likers.count !== null ? likers.count.toLocaleString() : STRINGS.DATA_UNAVAILABLE;
+      valLikers.textContent = likers.count !== null ? likers.count.toLocaleString() : '0';
     }
     if (subLikers) {
-      subLikers.textContent =
-        likers.percentage !== null ? `${likers.percentage.toFixed(1)}%` : '';
+      subLikers.textContent = likers.percentage !== null ? `${likers.percentage.toFixed(1)}%` : '';
     }
 
-    // 4. Drop-off
     const valDropoff = this.shadow.querySelector('#val-dropoff');
     const subDropoff = this.shadow.querySelector('#sub-dropoff');
+    const isFirstSlide =
+      this.currentMeta !== null &&
+      (this.currentMeta.slideIndex === 0 || this.currentMeta.slideCount === 1);
+
     if (valDropoff) {
-      valDropoff.textContent =
-        dropOff.rate !== null ? `${(dropOff.rate * 100).toFixed(1)}%` : STRINGS.DATA_UNAVAILABLE;
+      if (isFirstSlide) {
+        valDropoff.textContent = 'Slide Pertama (0%)';
+      } else if (dropOff.rate !== null) {
+        valDropoff.textContent = `${(dropOff.rate * 100).toFixed(1)}%`;
+      } else {
+        valDropoff.textContent = '—';
+      }
     }
     if (subDropoff) {
       subDropoff.textContent = dropOff.isEstimate ? STRINGS.BADGE_ESTIMATE : '';
     }
 
-    // Tab Counts
     const countAll = this.shadow.querySelector('#count-all');
     const countNon = this.shadow.querySelector('#count-nonfollowers');
     const countLik = this.shadow.querySelector('#count-likers');
@@ -718,26 +768,26 @@ export class StorySidebarController {
     if (countAll) countAll.textContent = String(tabs.all.length);
     if (countNon) countNon.textContent = String(tabs.nonFollowers.length);
     if (countLik) countLik.textContent = String(tabs.likers.length);
-    if (countUnv) countUnv.textContent = tabs.unviewed.length ? String(tabs.unviewed.length) : '-';
+    if (countUnv) {
+      countUnv.textContent =
+        this.followerCache && this.followerCache.ids.size > 0 ? String(tabs.unviewed.length) : '—';
+    }
 
-    // Timing Buckets Chart
     this.renderTimingChart(timingBuckets);
   }
 
   private renderTimingChart(buckets: AnalyticsResult['timingBuckets']): void {
-    const container = this.shadow.querySelector('#dpg-timing-chart');
+    const container = this.shadow.querySelector<HTMLElement>('#dpg-timing-chart');
     if (!container) return;
 
+    // Hide timing chart cleanly if timestamps are missing from API payload
     if (!buckets || buckets.length === 0) {
-      container.innerHTML = `
-        <div class="dpg-chart-empty">
-          <span class="dpg-chart-title">Kecepatan Penonton</span>
-          <span class="dpg-chart-unavailable">${STRINGS.DATA_UNAVAILABLE}</span>
-        </div>
-      `;
+      container.style.display = 'none';
+      container.innerHTML = '';
       return;
     }
 
+    container.style.display = 'flex';
     const maxCount = Math.max(...buckets.map((b) => b.count), 1);
     const barsHtml = buckets
       .map((b) => {
@@ -755,7 +805,7 @@ export class StorySidebarController {
 
     container.innerHTML = `
       <div class="dpg-chart-header">
-        <span class="dpg-chart-title">Waktu Melihat Story</span>
+        <span class="dpg-chart-title">Distribusi Waktu Penonton</span>
       </div>
       <div class="dpg-chart-bars">
         ${barsHtml}
@@ -763,17 +813,21 @@ export class StorySidebarController {
     `;
   }
 
-  /**
-   * Safe Viewer List Rendering
-   * Uses textContent exclusively for user-supplied data (Guardrail B: XSS prevention).
-   */
   private renderViewerList(): void {
     const listInner = this.shadow.querySelector('.dpg-viewer-list-inner');
     if (!listInner) return;
 
+    // Cleanly detach any previous scroll handler before re-rendering
+    if (this.activeScrollContainer && this.activeScrollHandler) {
+      this.activeScrollContainer.removeEventListener('scroll', this.activeScrollHandler);
+      this.activeScrollContainer = null;
+      this.activeScrollHandler = null;
+    }
+
     listInner.innerHTML = '';
 
     if (!this.currentAnalytics) {
+      this.currentFilteredList = [];
       const emptyEl = document.createElement('div');
       emptyEl.className = 'dpg-list-empty';
       emptyEl.textContent = STRINGS.WAITING_DATA;
@@ -798,9 +852,11 @@ export class StorySidebarController {
     }
 
     if (this.currentTab === 'unviewed' && sourceList.length === 0) {
+      this.currentFilteredList = [];
       const emptyEl = document.createElement('div');
       emptyEl.className = 'dpg-list-empty';
-      emptyEl.textContent = STRINGS.DATA_UNAVAILABLE;
+      const hasFollowers = Boolean(this.followerCache && this.followerCache.ids.size > 0);
+      emptyEl.textContent = hasFollowers ? STRINGS.UNVIEWED_ALL_WATCHED : STRINGS.UNVIEWED_EMPTY_SYNC;
       listInner.appendChild(emptyEl);
       return;
     }
@@ -813,6 +869,8 @@ export class StorySidebarController {
         })
       : sourceList;
 
+    this.currentFilteredList = filtered;
+
     if (filtered.length === 0) {
       const emptyEl = document.createElement('div');
       emptyEl.className = 'dpg-list-empty';
@@ -821,7 +879,6 @@ export class StorySidebarController {
       return;
     }
 
-    // Render items with chunking (windowed incremental rendering) for large lists
     const CHUNK_SIZE = 100;
     const initialLimit = Math.min(filtered.length, CHUNK_SIZE);
     const fragment = document.createDocumentFragment();
@@ -852,6 +909,8 @@ export class StorySidebarController {
           }
         }
       };
+      this.activeScrollContainer = scrollContainer;
+      this.activeScrollHandler = onScroll;
       scrollContainer.addEventListener('scroll', onScroll, { passive: true });
     }
   }
@@ -863,7 +922,6 @@ export class StorySidebarController {
     row.target = '_blank';
     row.rel = 'noopener noreferrer';
 
-    // Avatar container
     const avatarBox = document.createElement('div');
     avatarBox.className = 'dpg-avatar-box';
 
@@ -875,9 +933,6 @@ export class StorySidebarController {
 
       const img = document.createElement('img');
       img.className = 'dpg-avatar-img';
-      // CRITICAL: Set referrerpolicy BEFORE src and remove any crossorigin attributes
-      img.referrerPolicy = 'no-referrer';
-      img.setAttribute('referrerpolicy', 'no-referrer');
       img.loading = 'lazy';
       img.alt = viewer.username;
       img.src = viewer.avatarUrl;
@@ -893,7 +948,6 @@ export class StorySidebarController {
       avatarBox.appendChild(fallbackDiv);
     }
 
-    // User info container
     const infoBox = document.createElement('div');
     infoBox.className = 'dpg-info-box';
 
@@ -902,13 +956,13 @@ export class StorySidebarController {
 
     const usernameSpan = document.createElement('span');
     usernameSpan.className = 'dpg-viewer-username';
-    usernameSpan.textContent = viewer.username; // XSS safe
+    usernameSpan.textContent = viewer.username;
     usernameLine.appendChild(usernameSpan);
 
     if (viewer.isVerified) {
       const verifiedIcon = document.createElement('span');
       verifiedIcon.className = 'dpg-verified-icon';
-      verifiedIcon.innerHTML = iconBadgeCheck(12, '#38bdf8');
+      verifiedIcon.innerHTML = iconBadgeCheck(12, '#5b8ec7');
       usernameLine.appendChild(verifiedIcon);
     }
 
@@ -917,11 +971,10 @@ export class StorySidebarController {
     if (viewer.fullName) {
       const fullNameSpan = document.createElement('span');
       fullNameSpan.className = 'dpg-viewer-fullname';
-      fullNameSpan.textContent = viewer.fullName; // XSS safe
+      fullNameSpan.textContent = viewer.fullName;
       infoBox.appendChild(fullNameSpan);
     }
 
-    // Badges container
     const badgesBox = document.createElement('div');
     badgesBox.className = 'dpg-badges-box';
 
@@ -936,7 +989,7 @@ export class StorySidebarController {
     if (viewer.followedBy === false) {
       const nonFollowerBadge = document.createElement('span');
       nonFollowerBadge.className = 'dpg-badge-nonfollower';
-      nonFollowerBadge.textContent = 'Non-follower';
+      nonFollowerBadge.textContent = 'Non-fol';
       badgesBox.appendChild(nonFollowerBadge);
     }
 
@@ -959,7 +1012,7 @@ export class StorySidebarController {
     if (body) {
       body.innerHTML = `
         <div class="dpg-state-container">
-          <div class="dpg-state-icon">${iconAlertTriangle(28, '#ef4444')}</div>
+          <div class="dpg-state-icon">${iconAlertTriangle(24, '#ef4444')}</div>
           <p class="dpg-state-text">${STRINGS.ERROR_DISABLED}</p>
         </div>
       `;
@@ -970,6 +1023,11 @@ export class StorySidebarController {
     if (this.searchDebounceTimer) {
       clearTimeout(this.searchDebounceTimer);
       this.searchDebounceTimer = null;
+    }
+    if (this.activeScrollContainer && this.activeScrollHandler) {
+      this.activeScrollContainer.removeEventListener('scroll', this.activeScrollHandler);
+      this.activeScrollContainer = null;
+      this.activeScrollHandler = null;
     }
     if (this.abortController) {
       this.abortController.abort();
@@ -985,7 +1043,7 @@ export class StorySidebarController {
   }
 
   /**
-   * CSS Styles (Strict CSP, System Fonts, Pure Inline Dark/Glass Aesthetic)
+   * Obsidian Dark Design System matching Instagram Stories & Downplaygram brand palette (#315B8C / #5b8ec7)
    */
   private getStyles(): string {
     return `
@@ -993,14 +1051,13 @@ export class StorySidebarController {
         all: initial;
         display: block !important;
         position: fixed !important;
-        right: 28px !important;
-        top: 50% !important;
-        transform: translateY(-50%) !important;
-        width: min(350px, calc(100vw - 32px)) !important;
-        max-height: 85vh !important;
-        z-index: 999999 !important;
-        pointer-events: auto !important;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif !important;
+        top: 20px !important;
+        right: 20px !important;
+        bottom: 84px !important;
+        width: min(344px, calc(100vw - 32px)) !important;
+        z-index: 999998 !important;
+        pointer-events: none !important;
+        font-family: ${SYSTEM_FONT_FAMILY} !important;
         box-sizing: border-box !important;
       }
 
@@ -1012,151 +1069,218 @@ export class StorySidebarController {
       .dpg-sidebar-root {
         position: relative;
         width: 100%;
-        max-height: 85vh;
+        height: 100%;
         display: flex;
         flex-direction: column;
-        transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s ease;
+        align-items: flex-end;
+        pointer-events: none;
       }
 
       .dpg-sidebar-root.collapsed {
-        transform: translateX(calc(100% - 36px));
+        height: auto;
       }
 
+      /* Toggle button: subtle icon inside header when expanded, clean horizontal pill when collapsed */
       .dpg-toggle-handle {
+        pointer-events: auto;
         position: absolute;
-        left: -36px;
-        top: 16px;
-        width: 36px;
-        height: 40px;
-        background: rgba(18, 24, 38, 0.95);
-        border: 1px solid rgba(255, 255, 255, 0.15);
-        border-right: none;
-        border-radius: 8px 0 0 8px;
-        color: #ffffff;
+        top: 12px;
+        right: 12px;
+        width: 28px;
+        height: 28px;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 8px;
+        color: #d4d4d8;
         cursor: pointer;
-        display: flex;
+        display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 4px;
-        padding: 0 4px;
-        box-shadow: -4px 4px 16px rgba(0, 0, 0, 0.4);
-        backdrop-filter: blur(12px);
-        -webkit-backdrop-filter: blur(12px);
+        gap: 6px;
         z-index: 10;
         outline: none;
+        transition: background 0.15s ease, color 0.15s ease;
+      }
+
+      .dpg-toggle-handle:hover {
+        background: rgba(255, 255, 255, 0.12);
+        color: #ffffff;
       }
 
       .dpg-toggle-handle:focus-visible {
-        outline: 2px solid #38bdf8;
+        outline: 2px solid #5b8ec7;
+      }
+
+      .dpg-sidebar-root.collapsed .dpg-toggle-handle {
+        position: static;
+        width: auto;
+        height: 36px;
+        padding: 0 14px;
+        border-radius: 9999px;
+        background: rgba(17, 17, 19, 0.94);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        color: #fafafa;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
       }
 
       .dpg-toggle-label {
-        writing-mode: vertical-rl;
-        text-orientation: mixed;
-        font-size: 11px;
+        font-size: 12.5px;
         font-weight: 600;
-        letter-spacing: 0.5px;
-        text-transform: uppercase;
-        color: #94a3b8;
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .dpg-sidebar-root:not(.collapsed) .dpg-toggle-label {
+        display: none;
       }
 
       .dpg-sidebar-card {
+        pointer-events: auto;
         width: 100%;
-        max-height: 85vh;
-        background: rgba(15, 23, 42, 0.94);
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 16px;
-        backdrop-filter: blur(20px);
-        -webkit-backdrop-filter: blur(20px);
-        box-shadow: 0 20px 40px -10px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.05);
-        color: #f1f5f9;
+        height: 100%;
+        background: rgba(17, 17, 19, 0.96);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 14px;
+        box-shadow: 0 20px 44px rgba(0, 0, 0, 0.65);
+        color: #fafafa;
         display: flex;
         flex-direction: column;
         overflow: hidden;
+      }
+
+      .dpg-sidebar-root.collapsed .dpg-sidebar-card {
+        display: none;
       }
 
       .dpg-header {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        padding: 14px 16px;
+        padding: 13px 48px 12px 16px;
         border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-        background: rgba(30, 41, 59, 0.5);
+        background: #141417;
+        flex-shrink: 0;
+        gap: 8px;
       }
 
       .dpg-header-left {
         display: flex;
-        align-items: baseline;
-        gap: 8px;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
       }
 
       .dpg-title {
-        font-size: 15px;
+        font-size: 14px;
         font-weight: 700;
-        letter-spacing: -0.2px;
-        color: #ffffff;
+        letter-spacing: -0.01em;
+        color: #fafafa;
       }
 
-      .dpg-slide-counter {
+      .dpg-meta-row {
+        display: flex;
+        align-items: center;
+        gap: 4px;
         font-size: 11px;
-        font-weight: 500;
-        color: #94a3b8;
+        color: #a1a1aa;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .dpg-meta-row:empty,
+      .dpg-slide-counter:empty + .dpg-story-time:empty {
+        display: none;
       }
 
       .dpg-coverage-badge {
-        font-size: 10px;
+        font-size: 10.5px;
         font-weight: 600;
-        padding: 3px 7px;
-        border-radius: 9999px;
-        background: rgba(56, 189, 248, 0.15);
-        color: #38bdf8;
-        border: 1px solid rgba(56, 189, 248, 0.3);
+        padding: 3px 8px;
+        border-radius: 6px;
+        background: rgba(91, 142, 199, 0.14);
+        color: #8bb8eb;
+        border: 1px solid rgba(91, 142, 199, 0.28);
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .dpg-coverage-badge:empty {
+        display: none;
       }
 
       .dpg-coverage-badge.partial {
-        background: rgba(245, 158, 11, 0.15);
+        background: rgba(245, 158, 11, 0.14);
         color: #fbbf24;
         border-color: rgba(245, 158, 11, 0.3);
       }
 
       .dpg-body {
-        padding: 14px;
+        padding: 12px 14px 14px;
         display: flex;
         flex-direction: column;
-        gap: 12px;
-        overflow-y: auto;
-        max-height: calc(85vh - 55px);
+        flex: 1;
+        min-height: 0;
+        overflow: hidden;
+      }
+
+      .dpg-dashboard-content {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        flex: 1;
+        min-height: 0;
       }
 
       /* States */
       .dpg-state-container {
-        padding: 32px 16px;
+        flex: 1;
+        padding: 28px 16px;
         display: flex;
         flex-direction: column;
         align-items: center;
         justify-content: center;
         text-align: center;
-        gap: 12px;
+        gap: 10px;
       }
 
       .dpg-state-icon {
+        width: 44px;
+        height: 44px;
+        border-radius: 12px;
+        background: rgba(91, 142, 199, 0.1);
+        border: 1px solid rgba(91, 142, 199, 0.2);
         display: flex;
         align-items: center;
         justify-content: center;
       }
 
-      .dpg-state-text {
-        font-size: 13px;
-        line-height: 1.5;
-        color: #94a3b8;
+      .dpg-state-title {
         margin: 0;
+        font-size: 13.5px;
+        font-weight: 600;
+        color: #fafafa;
+      }
+
+      .dpg-state-text {
+        font-size: 12.5px;
+        line-height: 1.5;
+        color: #a1a1aa;
+        margin: 0;
+        max-width: 260px;
+      }
+
+      .dpg-idle-sync-wrap {
+        margin-top: 6px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 6px;
       }
 
       .dpg-spinner {
-        width: 24px;
-        height: 24px;
-        border: 2px solid rgba(255, 255, 255, 0.15);
-        border-top-color: #38bdf8;
+        width: 22px;
+        height: 22px;
+        border: 2px solid rgba(255, 255, 255, 0.12);
+        border-top-color: #5b8ec7;
         border-radius: 50%;
         animation: dpg-spin 0.8s linear infinite;
       }
@@ -1165,58 +1289,201 @@ export class StorySidebarController {
         to { transform: rotate(360deg); }
       }
 
+      /* Hero Metric Card */
+      .dpg-hero-card {
+        background: #18181b;
+        border: 1px solid rgba(255, 255, 255, 0.07);
+        border-radius: 10px;
+        padding: 10px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+
+      .dpg-hero-top {
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+      }
+
+      .dpg-metric-label {
+        font-size: 11px;
+        font-weight: 500;
+        color: #a1a1aa;
+      }
+
+      .dpg-hero-value {
+        font-size: 24px;
+        font-weight: 700;
+        color: #ffffff;
+        letter-spacing: -0.02em;
+        line-height: 1.15;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .dpg-metric-sub {
+        font-size: 10.5px;
+        color: #a1a1aa;
+      }
+
       .dpg-partial-banner {
         display: flex;
         align-items: center;
-        gap: 8px;
-        padding: 8px 10px;
-        border-radius: 8px;
-        background: rgba(245, 158, 11, 0.12);
-        border: 1px solid rgba(245, 158, 11, 0.25);
+        gap: 6px;
+        padding: 6px 8px;
+        border-radius: 7px;
+        background: rgba(245, 158, 11, 0.1);
+        border: 1px solid rgba(245, 158, 11, 0.22);
         font-size: 11px;
         color: #fbbf24;
       }
 
-      /* Follower Sync Action Banner */
+      /* Secondary 3-Column Strip */
+      .dpg-metrics-strip {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+        flex-shrink: 0;
+      }
+
+      .dpg-mini-card {
+        background: #18181b;
+        border: 1px solid rgba(255, 255, 255, 0.07);
+        border-radius: 9px;
+        padding: 8px 9px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+      }
+
+      .dpg-mini-label {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        font-size: 10.5px;
+        font-weight: 500;
+        color: #a1a1aa;
+        white-space: nowrap;
+      }
+
+      .dpg-mini-val {
+        font-size: 15px;
+        font-weight: 700;
+        color: #fafafa;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      #val-dropoff {
+        font-size: 13px;
+        line-height: 1.3;
+      }
+
+      .dpg-mini-sub {
+        font-size: 10px;
+        color: #71717a;
+        min-height: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* Timing Chart */
+      .dpg-chart-container {
+        background: #18181b;
+        border: 1px solid rgba(255, 255, 255, 0.07);
+        border-radius: 10px;
+        padding: 9px 10px;
+        flex-direction: column;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+
+      .dpg-chart-title {
+        font-size: 11px;
+        font-weight: 600;
+        color: #a1a1aa;
+      }
+
+      .dpg-chart-bars {
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        height: 44px;
+        gap: 6px;
+      }
+
+      .dpg-bar-group {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 3px;
+        height: 100%;
+      }
+
+      .dpg-bar-track {
+        flex: 1;
+        width: 100%;
+        max-width: 16px;
+        background: rgba(255, 255, 255, 0.05);
+        border-radius: 3px;
+        display: flex;
+        align-items: flex-end;
+        overflow: hidden;
+      }
+
+      .dpg-bar-fill {
+        width: 100%;
+        background: #5b8ec7;
+        border-radius: 3px;
+      }
+
+      .dpg-bar-label {
+        font-size: 9px;
+        color: #71717a;
+      }
+
+      /* Follower Sync Banner */
       .dpg-sync-banner {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        padding: 6px 10px;
+        padding: 6px 8px;
         border-radius: 8px;
-        background: rgba(30, 41, 59, 0.45);
-        border: 1px solid rgba(255, 255, 255, 0.08);
+        background: #18181b;
+        border: 1px solid rgba(255, 255, 255, 0.07);
+        flex-shrink: 0;
       }
 
       .dpg-sync-btn {
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        background: rgba(56, 189, 248, 0.12);
-        border: 1px solid rgba(56, 189, 248, 0.3);
+        background: rgba(49, 91, 140, 0.22);
+        border: 1px solid rgba(91, 142, 199, 0.35);
         border-radius: 6px;
-        color: #7dd3fc;
+        color: #e4e4e7;
         padding: 5px 9px;
         font-size: 11px;
         font-weight: 600;
         cursor: pointer;
-        transition: all 0.15s ease;
+        transition: background 0.15s ease;
         outline: none;
+        white-space: nowrap;
       }
 
       .dpg-sync-btn:hover:not(:disabled) {
-        background: rgba(56, 189, 248, 0.22);
+        background: rgba(49, 91, 140, 0.36);
         color: #ffffff;
       }
 
       .dpg-sync-btn:disabled {
         opacity: 0.6;
         cursor: not-allowed;
-      }
-
-      .dpg-sync-btn:focus-visible {
-        outline: 2px solid #38bdf8;
       }
 
       .dpg-sync-icon {
@@ -1230,144 +1497,36 @@ export class StorySidebarController {
       }
 
       .dpg-sync-status {
-        font-size: 10px;
-        color: #94a3b8;
+        font-size: 10.5px;
+        color: #a1a1aa;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        max-width: 140px;
+        max-width: 120px;
       }
 
-      /* 2x2 Metrics Grid */
-      .dpg-metrics-grid {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 8px;
-      }
-
-      .dpg-metric-card {
-        background: rgba(30, 41, 59, 0.6);
-        border: 1px solid rgba(255, 255, 255, 0.07);
-        border-radius: 10px;
-        padding: 10px;
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-      }
-
-      .dpg-metric-header {
+      /* Search + Copy */
+      .dpg-search-row {
         display: flex;
         align-items: center;
-        justify-content: space-between;
-      }
-
-      .dpg-metric-label {
-        font-size: 11px;
-        font-weight: 500;
-        color: #94a3b8;
-      }
-
-      .dpg-metric-value {
-        font-size: 18px;
-        font-weight: 700;
-        color: #ffffff;
-        letter-spacing: -0.3px;
-      }
-
-      .dpg-metric-sub {
-        font-size: 10px;
-        color: #64748b;
-        min-height: 13px;
-      }
-
-      /* Chart */
-      .dpg-chart-container {
-        background: rgba(30, 41, 59, 0.4);
-        border: 1px solid rgba(255, 255, 255, 0.06);
-        border-radius: 10px;
-        padding: 10px;
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
-      }
-
-      .dpg-chart-header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-      }
-
-      .dpg-chart-title {
-        font-size: 11px;
-        font-weight: 600;
-        color: #94a3b8;
-      }
-
-      .dpg-chart-bars {
-        display: flex;
-        align-items: flex-end;
-        justify-content: space-between;
-        height: 52px;
         gap: 6px;
-        padding-top: 4px;
+        flex-shrink: 0;
       }
 
-      .dpg-bar-group {
-        flex: 1;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 4px;
-        height: 100%;
-      }
-
-      .dpg-bar-track {
-        flex: 1;
-        width: 100%;
-        max-width: 18px;
-        background: rgba(255, 255, 255, 0.05);
-        border-radius: 4px;
-        display: flex;
-        align-items: flex-end;
-        overflow: hidden;
-      }
-
-      .dpg-bar-fill {
-        width: 100%;
-        background: linear-gradient(180deg, #38bdf8 0%, #0284c7 100%);
-        border-radius: 4px;
-        transition: height 0.3s ease;
-      }
-
-      .dpg-bar-label {
-        font-size: 9px;
-        color: #64748b;
-      }
-
-      .dpg-chart-empty {
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-      }
-
-      .dpg-chart-unavailable {
-        font-size: 11px;
-        color: #64748b;
-      }
-
-      /* Search Box */
       .dpg-search-box {
+        flex: 1;
         display: flex;
         align-items: center;
-        gap: 8px;
-        background: rgba(30, 41, 59, 0.8);
+        gap: 7px;
+        background: #09090b;
         border: 1px solid rgba(255, 255, 255, 0.1);
         border-radius: 8px;
-        padding: 6px 10px;
+        padding: 6px 9px;
+        min-width: 0;
       }
 
       .dpg-search-box:focus-within {
-        border-color: #38bdf8;
+        border-color: #5b8ec7;
       }
 
       .dpg-search-input {
@@ -1375,21 +1534,53 @@ export class StorySidebarController {
         background: transparent;
         border: none;
         outline: none;
-        color: #ffffff;
+        color: #fafafa;
         font-size: 12px;
+        min-width: 0;
       }
 
       .dpg-search-input::placeholder {
-        color: #64748b;
+        color: #71717a;
       }
 
-      /* Tabs */
+      .dpg-search-clear {
+        background: transparent;
+        border: none;
+        color: #a1a1aa;
+        cursor: pointer;
+        font-size: 15px;
+        line-height: 1;
+        padding: 0 2px;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .dpg-copy-btn {
+        background: #18181b;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 8px;
+        color: #d4d4d8;
+        font-size: 11px;
+        font-weight: 600;
+        padding: 6px 10px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .dpg-copy-btn:hover {
+        background: #27272a;
+        color: #ffffff;
+      }
+
+      /* Segmented Tabs */
       .dpg-tab-bar {
         display: flex;
-        gap: 4px;
-        background: rgba(30, 41, 59, 0.5);
+        gap: 3px;
+        background: #09090b;
+        border: 1px solid rgba(255, 255, 255, 0.06);
         border-radius: 8px;
         padding: 3px;
+        flex-shrink: 0;
       }
 
       .dpg-tab-btn {
@@ -1398,41 +1589,59 @@ export class StorySidebarController {
         border: none;
         outline: none;
         border-radius: 6px;
-        padding: 6px 4px;
-        font-size: 10px;
+        padding: 5px 4px;
+        font-size: 10.5px;
         font-weight: 600;
-        color: #94a3b8;
+        color: #a1a1aa;
         cursor: pointer;
         display: flex;
         align-items: center;
         justify-content: center;
         gap: 4px;
+        white-space: nowrap;
         transition: all 0.15s ease;
       }
 
       .dpg-tab-btn:focus-visible {
-        outline: 2px solid #38bdf8;
+        outline: 2px solid #5b8ec7;
       }
 
       .dpg-tab-btn.active {
-        background: rgba(255, 255, 255, 0.1);
+        background: #27272a;
         color: #ffffff;
       }
 
       .dpg-tab-count {
-        font-size: 9px;
-        padding: 1px 4px;
+        font-size: 9.5px;
+        padding: 1px 5px;
         border-radius: 9999px;
-        background: rgba(255, 255, 255, 0.1);
+        background: rgba(255, 255, 255, 0.08);
+        color: #d4d4d8;
+        font-variant-numeric: tabular-nums;
       }
 
-      /* Viewer List */
+      .dpg-tab-btn.active .dpg-tab-count {
+        background: rgba(91, 142, 199, 0.25);
+        color: #ffffff;
+      }
+
+      /* Single-Scroll Viewer List */
       .dpg-viewer-list {
+        flex: 1;
+        min-height: 120px;
         display: flex;
         flex-direction: column;
-        max-height: 240px;
         overflow-y: auto;
         overscroll-behavior: contain;
+        padding-right: 2px;
+      }
+
+      .dpg-viewer-list::-webkit-scrollbar {
+        width: 5px;
+      }
+      .dpg-viewer-list::-webkit-scrollbar-thumb {
+        background: rgba(255, 255, 255, 0.14);
+        border-radius: 999px;
       }
 
       .dpg-viewer-list-inner {
@@ -1449,7 +1658,7 @@ export class StorySidebarController {
         border-radius: 8px;
         text-decoration: none;
         color: inherit;
-        transition: background 0.15s ease;
+        transition: background 0.12s ease;
       }
 
       .dpg-viewer-row:hover, .dpg-viewer-row:focus-visible {
@@ -1463,7 +1672,7 @@ export class StorySidebarController {
         border-radius: 50%;
         overflow: hidden;
         flex-shrink: 0;
-        background: #1e293b;
+        background: #27272a;
       }
 
       .dpg-avatar-img {
@@ -1480,8 +1689,8 @@ export class StorySidebarController {
         justify-content: center;
         font-size: 12px;
         font-weight: 700;
-        background: #334155;
-        color: #f1f5f9;
+        background: #27272a;
+        color: #f4f4f5;
       }
 
       .dpg-info-box {
@@ -1498,17 +1707,17 @@ export class StorySidebarController {
       }
 
       .dpg-viewer-username {
-        font-size: 12px;
+        font-size: 12.5px;
         font-weight: 600;
-        color: #ffffff;
+        color: #fafafa;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
       }
 
       .dpg-viewer-fullname {
-        font-size: 10px;
-        color: #94a3b8;
+        font-size: 10.5px;
+        color: #a1a1aa;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -1527,12 +1736,12 @@ export class StorySidebarController {
       }
 
       .dpg-badge-nonfollower {
-        font-size: 9px;
+        font-size: 9.5px;
         font-weight: 600;
         padding: 2px 5px;
         border-radius: 4px;
-        background: rgba(239, 68, 68, 0.15);
-        color: #f87171;
+        background: rgba(239, 68, 68, 0.14);
+        color: #fca5a5;
         border: 1px solid rgba(239, 68, 68, 0.25);
       }
 
@@ -1540,19 +1749,19 @@ export class StorySidebarController {
         padding: 24px 12px;
         text-align: center;
         font-size: 12px;
-        color: #64748b;
+        color: #a1a1aa;
+        line-height: 1.45;
       }
 
-      /* Responsive Drawer mode */
       @media (max-width: 1100px) {
         :host {
           right: 12px !important;
-          width: min(320px, calc(100vw - 24px)) !important;
+          width: min(316px, calc(100vw - 24px)) !important;
         }
       }
 
       @media (prefers-reduced-motion: reduce) {
-        .dpg-sidebar-root, .dpg-spinner, .dpg-bar-fill, .dpg-viewer-row {
+        .dpg-sidebar-root, .dpg-spinner, .dpg-viewer-row {
           transition: none !important;
           animation: none !important;
         }
@@ -1561,10 +1770,6 @@ export class StorySidebarController {
   }
 }
 
-/**
- * Custom Element definition wrapper
- * Safe for isolated worlds where customElements might be null or undefined.
- */
 let activeSidebarController: StorySidebarController | null = null;
 
 export function mountStorySidebar(): StorySidebarController | null {
@@ -1572,10 +1777,8 @@ export function mountStorySidebar(): StorySidebarController | null {
     return null;
   }
 
-  // Idempotent mount: ensure only 1 host element exists
   let host = document.querySelector<HTMLElement>(STORY_SIDEBAR_TAG);
   if (!host) {
-    // Register custom element if supported
     if (
       typeof window !== 'undefined' &&
       window.customElements &&
@@ -1584,9 +1787,7 @@ export function mountStorySidebar(): StorySidebarController | null {
     ) {
       try {
         window.customElements.define(STORY_SIDEBAR_TAG, class extends HTMLElement {});
-      } catch {
-        // Ignore race condition definition
-      }
+      } catch {}
     }
 
     host = document.createElement(STORY_SIDEBAR_TAG);
@@ -1599,15 +1800,18 @@ export function mountStorySidebar(): StorySidebarController | null {
   return activeSidebarController;
 }
 
-export function getStorySidebar(): StorySidebarController | null {
-  return activeSidebarController;
-}
-
 export function unmountStorySidebar(): void {
   if (activeSidebarController) {
     activeSidebarController.destroy();
     activeSidebarController = null;
+  } else if (typeof document !== 'undefined') {
+    const existing = document.querySelector(STORY_SIDEBAR_TAG);
+    if (existing) {
+      safeRemoveNode(existing);
+    }
   }
-  const host = document.querySelector(STORY_SIDEBAR_TAG);
-  safeRemoveNode(host);
+}
+
+export function getStorySidebar(): StorySidebarController | null {
+  return activeSidebarController;
 }

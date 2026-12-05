@@ -1,11 +1,20 @@
 /**
  * Downplaygram Story Analytics - Route Observer & Mount Lifecycle Engine
- * Detects SPA navigations into and out of /stories/*
- * Manages idempotent mount/unmount and 150ms cancelable fade-out on unmount.
+ * Enforces strict Owner-Only mounting: NEVER mounts on other users' stories or highlights.
+ * Synchronizes slide-specific snapshots and clean unmount transitions.
  */
 
 import { mountStorySidebar, unmountStorySidebar, getStorySidebar } from '../../ui/storySidebar';
-import { resolveActiveAccount, isStoryOwner } from './account-resolver';
+import {
+  resolveActiveAccount,
+  isStoryOwner,
+  hydrateActiveAccountFromStorage,
+  persistVerifiedSelfAccount,
+} from './account-resolver';
+import { capturedReelMetas } from './relay-listener';
+import { storyAnalyticsStore } from '../../lib/story-analytics/store';
+import { storyReelsCache } from '../../lib/media-cache';
+import { computeStoryAnalytics } from '../../analytics/storyAnalytics';
 import { isExtensionContextValid } from '../../lib/runtime';
 
 export interface StoryRouteMatch {
@@ -45,6 +54,7 @@ export function matchStoryRoute(pathname: string): StoryRouteMatch {
 
 export class StoryRouteLifecycle {
   private lastUrl = '';
+  private lastPathname = '';
   private pendingUnmountTimer: ReturnType<typeof setTimeout> | null = null;
   private isDestroyed = false;
   private cleanupFns: Array<() => void> = [];
@@ -57,9 +67,9 @@ export class StoryRouteLifecycle {
     if (typeof window === 'undefined') return;
 
     this.lastUrl = window.location.href;
+    this.lastPathname = window.location.pathname;
     this.handleRouteChange(window.location.pathname);
 
-    // 1. Popstate & Hashchange
     const onPopstate = () => this.checkUrlChange();
     window.addEventListener('popstate', onPopstate);
     window.addEventListener('hashchange', onPopstate);
@@ -68,7 +78,6 @@ export class StoryRouteLifecycle {
       window.removeEventListener('hashchange', onPopstate);
     });
 
-    // 2. Navigation API (Modern Chrome)
     const navObj = (window as unknown as { navigation?: EventTarget }).navigation;
     if (navObj && typeof navObj.addEventListener === 'function') {
       const onNavigateEvent = () => setTimeout(() => this.checkUrlChange(), 0);
@@ -78,7 +87,6 @@ export class StoryRouteLifecycle {
       });
     }
 
-    // 3. Safety-net polling check (500ms)
     const pollInterval = setInterval(() => {
       if (!isExtensionContextValid()) {
         this.destroy();
@@ -94,17 +102,50 @@ export class StoryRouteLifecycle {
     const current = window.location.href;
     if (current !== this.lastUrl) {
       this.lastUrl = current;
+      this.lastPathname = window.location.pathname;
       this.handleRouteChange(window.location.pathname);
     }
   }
 
+  public recheckCurrentRoute(): void {
+    if (this.isDestroyed || typeof window === 'undefined') return;
+    this.handleRouteChange(window.location.pathname);
+  }
+
   public handleRouteChange(pathname: string): void {
     if (this.isDestroyed) return;
+    this.lastPathname = pathname;
 
     const match = matchStoryRoute(pathname);
 
     if (match.isStoryRoute && match.username) {
-      // Cancel pending unmount timer on rapid re-entry
+      const activeAccount = resolveActiveAccount();
+      const isOwner = isStoryOwner(match.username, activeAccount, false, match.mediaId);
+
+      // STRICT OWNER-ONLY GUARD: Never mount on another user's story!
+      if (!isOwner) {
+        if (this.pendingUnmountTimer) {
+          clearTimeout(this.pendingUnmountTimer);
+          this.pendingUnmountTimer = null;
+        }
+        unmountStorySidebar();
+
+        // Try async background cookie + storage hydration once in case ds_user_id wasn't ready synchronously
+        const expectedPath = pathname;
+        hydrateActiveAccountFromStorage()
+          .then((hydrated) => {
+            if (this.isDestroyed || this.lastPathname !== expectedPath) return;
+            if (isStoryOwner(match.username!, hydrated, false, match.mediaId)) {
+              if (hydrated.id && match.username) {
+                persistVerifiedSelfAccount(hydrated.id, match.username);
+              }
+              this.handleRouteChange(expectedPath);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+
       if (this.pendingUnmountTimer) {
         clearTimeout(this.pendingUnmountTimer);
         this.pendingUnmountTimer = null;
@@ -113,24 +154,45 @@ export class StoryRouteLifecycle {
       const sidebar = mountStorySidebar();
       if (!sidebar) return;
 
-      const activeAccount = resolveActiveAccount();
-      const isOwner = isStoryOwner(match.username, activeAccount);
+      if (activeAccount.id && match.username) {
+        persistVerifiedSelfAccount(activeAccount.id, match.username);
+      }
 
-      sidebar.updateStoryMeta({
-        accountId: activeAccount.id || activeAccount.username || '',
-        mediaId: match.mediaId || '',
-        takenAt: null,
-        slideIndex: null,
-        slideCount: null,
-      });
+      const accountId = activeAccount.id || activeAccount.username || '';
+      const resolvedMediaId =
+        match.mediaId ||
+        storyReelsCache.get(`story:${match.username.toLowerCase()}`)?.items?.[0]?.id ||
+        '';
 
-      if (!isOwner) {
-        sidebar.setState('unavailable_not_owner');
-      } else if (sidebar.getState() === 'unavailable_not_owner') {
-        sidebar.setState('idle');
+      const reelMeta = resolvedMediaId ? capturedReelMetas.get(resolvedMediaId) : undefined;
+      const storyMeta = {
+        accountId,
+        mediaId: resolvedMediaId,
+        takenAt: reelMeta?.takenAt ?? null,
+        slideIndex: reelMeta?.slideIndex ?? null,
+        slideCount: reelMeta?.slideCount ?? null,
+      };
+
+      // Check if we already captured a viewer snapshot for this exact slide
+      const existingSnap =
+        (resolvedMediaId && activeAccount.id
+          ? storyAnalyticsStore.getSnapshot(activeAccount.id, resolvedMediaId)
+          : null) ||
+        (resolvedMediaId && activeAccount.username
+          ? storyAnalyticsStore.getSnapshot(activeAccount.username, resolvedMediaId)
+          : null);
+
+      if (existingSnap) {
+        sidebar.updateStoryMeta(storyMeta);
+        sidebar.setSnapshot(existingSnap);
+        const followerCache = sidebar.getFollowerCache();
+        const analytics = computeStoryAnalytics(existingSnap, followerCache, storyMeta);
+        sidebar.updateAnalytics(analytics);
+      } else {
+        // Reset previous slide analytics cleanly when moving to an uncaptured slide
+        sidebar.resetForSlide(storyMeta);
       }
     } else {
-      // Non-story or highlights: fade out and unmount with 150ms timer
       if (!this.pendingUnmountTimer) {
         this.pendingUnmountTimer = setTimeout(() => {
           this.pendingUnmountTimer = null;

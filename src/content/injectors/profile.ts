@@ -1,13 +1,31 @@
 /**
  * Downplaygram Profile Injector
- * Injects an HD Avatar download overlay on Instagram profile avatars.
+ * Injects:
+ * 1. HD Avatar download overlay on Instagram profile avatars.
+ * 2. "Unduh Postingan" bulk download trigger on profile pages.
  */
 
 import { extractImageUrl } from '../../lib/media-sniffer';
-import { formatAvatarFilename, buildDownloadPath, sanitizeUsername } from '../../lib/sanitizer';
+import { formatAvatarFilename, buildDownloadPath } from '../../lib/sanitizer';
 import { downloadFile } from '../../lib/downloader';
+import { iconDownload } from '../../ui/icons';
+import { SYSTEM_FONT_FAMILY, injectGlobalThemeStyles } from '../../ui/theme';
+import { openProfileBatchModal } from './profile-batch-modal';
 
 const INJECT_MARKER = 'data-downplaygram-profile-injected';
+const BATCH_BTN_ID = 'downplaygram-profile-batch-btn';
+
+const RESERVED_PATHS = new Set([
+  'explore',
+  'reels',
+  'reel',
+  'stories',
+  'direct',
+  'accounts',
+  'emails',
+  'p',
+  'challenge',
+]);
 
 /**
  * Extracts username from profile page URL.
@@ -15,9 +33,10 @@ const INJECT_MARKER = 'data-downplaygram-profile-injected';
 function getProfileUsername(): string | null {
   const parts = location.pathname.split('/').filter(Boolean);
   const candidate = parts[0];
-  if (candidate) {
-    const reserved = ['explore', 'reels', 'stories', 'direct', 'accounts', 'emails'];
-    if (!reserved.includes(candidate)) {
+  if (candidate && !RESERVED_PATHS.has(candidate.toLowerCase())) {
+    // Allow /username/, /username/reels/, /username/tagged/
+    const sub = parts[1];
+    if (!sub || sub === 'reels' || sub === 'tagged' || sub === 'channel') {
       return candidate;
     }
   }
@@ -46,13 +65,17 @@ async function handleAvatarDownload(avatarImg: HTMLImageElement, button: HTMLEle
       filename,
     });
 
-    console.log('[Downplaygram] Downloading profile avatar:', { username, filepath, avatarUrl });
     const res = await downloadFile(avatarUrl, filepath);
 
     if (res.success) {
       button.style.color = '#22c55e';
       setTimeout(() => {
-        button.style.color = 'currentColor';
+        button.style.color = '#ffffff';
+      }, 1500);
+    } else {
+      button.style.color = '#ef4444';
+      setTimeout(() => {
+        button.style.color = '#ffffff';
       }, 1500);
     }
   } catch (err) {
@@ -104,13 +127,7 @@ function createAvatarOverlay(avatarImg: HTMLImageElement): HTMLElement {
     outline: none;
   `;
 
-  button.innerHTML = `
-    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-      <polyline points="7 10 12 15 17 10"></polyline>
-      <line x1="12" y1="15" x2="12" y2="3"></line>
-    </svg>
-  `;
+  button.innerHTML = iconDownload(28, 'currentColor');
 
   container.addEventListener('mouseenter', () => {
     container.style.opacity = '1';
@@ -132,40 +149,108 @@ function createAvatarOverlay(avatarImg: HTMLImageElement): HTMLElement {
 }
 
 /**
- * Scans profile header for avatar and mounts the circular hover overlay.
+ * Injects the "Unduh Postingan" bulk download action button on profile pages.
+ */
+export function injectProfileBatchDownloadButton(username: string): void {
+  const existing = document.getElementById(BATCH_BTN_ID);
+  if (existing) {
+    if (existing.dataset.username === username.toLowerCase()) {
+      return;
+    }
+    existing.remove();
+  }
+
+  const header = document.querySelector('main header') || document.querySelector('header');
+  if (!header || !header.parentElement) return;
+
+  const wrapper = document.createElement('div');
+  wrapper.id = BATCH_BTN_ID;
+  wrapper.dataset.username = username.toLowerCase();
+  wrapper.style.cssText = `
+    display: flex;
+    justify-content: flex-end;
+    width: 100%;
+    max-width: 935px;
+    margin: 0 auto 12px;
+    padding: 0 20px;
+    box-sizing: border-box;
+  `;
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.setAttribute('aria-label', `Unduh Semua Postingan @${username}`);
+  btn.style.cssText = `
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    background: rgba(49, 91, 140, 0.16);
+    color: var(--dpg-text-primary, #f5ebdd);
+    border: 1px solid rgba(91, 142, 199, 0.35);
+    border-radius: 8px;
+    padding: 7px 13px;
+    font-size: 12.5px;
+    font-weight: 600;
+    font-family: ${SYSTEM_FONT_FAMILY};
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  `;
+
+  btn.innerHTML = `${iconDownload(15, 'currentColor')}<span>Unduh Semua Postingan</span>`;
+
+  btn.onmouseenter = () => {
+    btn.style.background = 'rgba(49, 91, 140, 0.28)';
+    btn.style.borderColor = '#5b8ec7';
+  };
+  btn.onmouseleave = () => {
+    btn.style.background = 'rgba(49, 91, 140, 0.16)';
+    btn.style.borderColor = 'rgba(91, 142, 199, 0.35)';
+  };
+
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openProfileBatchModal(username);
+  });
+
+  wrapper.appendChild(btn);
+  header.insertAdjacentElement('afterend', wrapper);
+}
+
+/**
+ * Scans profile header for avatar and mounts the circular hover overlay + bulk post downloader.
  */
 export function injectProfileAvatarButton(): void {
   const username = getProfileUsername();
-  if (!username) return;
+  if (!username) {
+    document.getElementById(BATCH_BTN_ID)?.remove();
+    return;
+  }
 
-  // Search for profile avatar inside header
-  const header = document.querySelector('header');
+  injectGlobalThemeStyles();
+  injectProfileBatchDownloadButton(username);
+
+  const header = document.querySelector('main header') || document.querySelector('header');
   if (!header) return;
 
-  const avatarImg = (
-    header.querySelector('img[alt*="profile picture"]') ||
+  const avatarImg = (header.querySelector('img[alt*="profile picture"]') ||
     header.querySelector('img[alt*="profil"]') ||
     header.querySelector('img[crossorigin="anonymous"]') ||
-    header.querySelector('img')
-  ) as HTMLImageElement | null;
+    header.querySelector('img')) as HTMLImageElement | null;
 
   if (!avatarImg) return;
 
-  // Locate the avatar circle wrapper
   const avatarWrapper =
     avatarImg.closest<HTMLElement>('div[role="button"]') ||
     avatarImg.closest<HTMLElement>('span[role="link"]') ||
     avatarImg.parentElement;
 
   if (avatarWrapper && !avatarWrapper.querySelector(`[${INJECT_MARKER}]`)) {
-    // Ensure wrapper coordinates and bounds are relative & circular
     avatarWrapper.style.position = 'relative';
     avatarWrapper.style.overflow = 'hidden';
     avatarWrapper.style.borderRadius = '50%';
 
     const overlay = createAvatarOverlay(avatarImg);
 
-    // Show overlay when user hovers over the avatar wrapper
     avatarWrapper.addEventListener('mouseenter', () => {
       overlay.style.opacity = '1';
     });
@@ -176,4 +261,3 @@ export function injectProfileAvatarButton(): void {
     avatarWrapper.appendChild(overlay);
   }
 }
-

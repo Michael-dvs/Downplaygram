@@ -1,6 +1,6 @@
 /**
  * Downplaygram In-Memory Zero-Telemetry Ghost Lightbox
- * Background fetches Instagram stories using active session cookies without navigating URL
+ * Fetches Instagram stories using active session cookies without navigating URL
  * and without firing seen beacons. Renders in isolated Shadow DOM modal.
  */
 
@@ -21,6 +21,8 @@ import {
   iconKey,
   iconAlertCircle,
   iconDownload,
+  iconSuccess,
+  iconError,
 } from '../../ui/icons';
 import { SYSTEM_FONT_FAMILY } from '../../ui/theme';
 
@@ -156,15 +158,6 @@ export class StoryLightbox {
         font-size: 12px;
         color: #a1a1aa;
       }
-      .ghost-tag {
-        font-size: 10px;
-        font-weight: 700;
-        color: #F5EBDD;
-        background: rgba(49, 91, 140, 0.3);
-        padding: 1px 6px;
-        border-radius: 6px;
-        border: 1px solid rgba(49, 91, 140, 0.5);
-      }
       .close-btn {
         background: none;
         border: none;
@@ -199,9 +192,7 @@ export class StoryLightbox {
         background: #ffffff;
         width: 0%;
       }
-      .progress-bar-fill.done {
-        width: 100%;
-      }
+      .progress-bar-fill.done,
       .progress-bar-fill.active {
         width: 100%;
       }
@@ -218,22 +209,25 @@ export class StoryLightbox {
         max-width: 100%;
         max-height: 100%;
         object-fit: contain;
+        position: relative;
+        z-index: 1;
       }
+      /* Leave bottom 60px uncovered so native <video controls> remain fully interactive */
       .nav-click-left {
         position: absolute;
         top: 0;
+        bottom: 60px;
         left: 0;
-        width: 35%;
-        height: 100%;
+        width: 28%;
         z-index: 2;
         cursor: pointer;
       }
       .nav-click-right {
         position: absolute;
         top: 0;
+        bottom: 60px;
         right: 0;
-        width: 35%;
-        height: 100%;
+        width: 28%;
         z-index: 2;
         cursor: pointer;
       }
@@ -258,12 +252,8 @@ export class StoryLightbox {
         background: rgba(255, 255, 255, 0.25);
         transform: translateY(-50%) scale(1.08);
       }
-      .nav-btn.prev {
-        left: 12px;
-      }
-      .nav-btn.next {
-        right: 12px;
-      }
+      .nav-btn.prev { left: 12px; }
+      .nav-btn.next { right: 12px; }
       .footer-actions {
         padding: 12px 16px;
         border-top: 1px solid #1c1c1c;
@@ -287,9 +277,14 @@ export class StoryLightbox {
         cursor: pointer;
         transition: opacity 0.15s ease, transform 0.1s ease;
       }
-      .btn-download-active:hover {
+      .btn-download-active:hover:not(:disabled) {
         opacity: 0.92;
         transform: translateY(-1px);
+      }
+      .btn-download-active:disabled,
+      .btn-download-all:disabled {
+        opacity: 0.65;
+        cursor: default;
       }
       .btn-download-all {
         display: flex;
@@ -306,10 +301,9 @@ export class StoryLightbox {
         cursor: pointer;
         transition: background 0.15s ease;
       }
-      .btn-download-all:hover {
+      .btn-download-all:hover:not(:disabled) {
         background: #27272a;
       }
-      /* Loading & Empty States */
       .state-container {
         flex: 1;
         display: flex;
@@ -320,17 +314,6 @@ export class StoryLightbox {
         text-align: center;
         gap: 16px;
         color: #ffffff;
-      }
-      .spinner {
-        width: 36px;
-        height: 36px;
-        border: 3px solid rgba(49, 91, 140, 0.2);
-        border-top-color: #315B8C;
-        border-radius: 50%;
-        animation: spin 0.8s linear infinite;
-      }
-      @keyframes spin {
-        to { transform: rotate(360deg); }
       }
       .state-title {
         font-size: 15px;
@@ -344,7 +327,6 @@ export class StoryLightbox {
         line-height: 1.4;
       }
       .btn-state-close {
-        margin-top: 8px;
         background: #27272a;
         color: #ffffff;
         border: none;
@@ -353,22 +335,41 @@ export class StoryLightbox {
         font-size: 13px;
         font-weight: 500;
         cursor: pointer;
-        transition: background 0.15s ease;
       }
       .btn-state-close:hover {
         background: #3f3f46;
+      }
+      .btn-state-retry {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: #315B8C;
+        color: #ffffff;
+        border: none;
+        border-radius: 8px;
+        padding: 8px 18px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: opacity 0.15s ease;
+      }
+      .btn-state-retry:hover {
+        opacity: 0.9;
+      }
+      .state-actions {
+        margin-top: 8px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
       }
     `;
     this.shadow.appendChild(style);
   }
 
-  /**
-   * Opens the in-memory lightbox and fetches target user stories.
-   */
   public async fetchAndOpen(rawUsername: string) {
     const cleanUser = sanitizeUsername(rawUsername);
     if (!cleanUser || cleanUser === 'anonymous') {
-      alert('Please enter a valid Instagram username.');
       return;
     }
 
@@ -377,20 +378,20 @@ export class StoryLightbox {
     }
 
     this.username = cleanUser;
+    this.userAvatarUrl = '';
     this.stories = [];
     this.currentIndex = 0;
     this.container.classList.add('active');
 
-    // Attach keyboard listener
     this.bindKeyboard();
-
-    // 1. Show Loading State
-    this.renderLoading(`Sedang mendapatkan alamat story @${cleanUser}...`);
+    this.renderLoading(`Sedang mendapatkan story @${cleanUser}...`);
 
     try {
-      // 2–5. Fetch via anonymous-service (handles cache, privacy, error taxonomy)
-      const { items, fromCacheFallback } = await fetchAnonymousStories(cleanUser);
+      const { items, avatarUrl, fromCacheFallback } = await fetchAnonymousStories(cleanUser);
       this.isFromCache = Boolean(fromCacheFallback);
+      if (avatarUrl) {
+        this.userAvatarUrl = avatarUrl;
+      }
 
       const parsedStories: StoryItem[] = items.map((item) => ({
         id: item.id,
@@ -400,7 +401,9 @@ export class StoryLightbox {
       }));
 
       if (parsedStories.length === 0) {
-        this.renderError(new AnonymousError(`@${cleanUser} tidak memiliki story aktif dalam 24 jam terakhir.`, 'NO_STORIES'));
+        this.renderError(
+          new AnonymousError(`@${cleanUser} tidak memiliki story aktif dalam 24 jam terakhir.`, 'NO_STORIES')
+        );
         return;
       }
 
@@ -469,9 +472,15 @@ export class StoryLightbox {
     }
   }
 
-  private async downloadCurrent() {
+  private async downloadCurrent(btn?: HTMLButtonElement) {
     const current = this.stories[this.currentIndex];
     if (!current) return;
+
+    const origHtml = btn?.innerHTML || '';
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = `${iconSpinner(16, '#000000')} Mengunduh...`;
+    }
 
     const ext = current.type === 'video' ? 'mp4' : 'jpg';
     const filename = formatStoryFilename(current.id, ext, current.timestamp);
@@ -481,12 +490,25 @@ export class StoryLightbox {
       filename,
     });
 
-    console.log('[Downplaygram] Lightbox: downloading current story', filepath);
-    await downloadFile(current.url, filepath);
+    const res = await downloadFile(current.url, filepath);
+    if (btn) {
+      btn.innerHTML = res.success
+        ? `${iconSuccess(16, '#16a34a')} Tersimpan`
+        : `${iconError(16, '#ef4444')} Gagal`;
+      setTimeout(() => {
+        btn.innerHTML = origHtml;
+        btn.disabled = false;
+      }, 1600);
+    }
   }
 
-  private async downloadAll() {
+  private async downloadAll(btn?: HTMLButtonElement) {
     if (this.stories.length === 0) return;
+
+    const origHtml = btn?.innerHTML || '';
+    if (btn) {
+      btn.disabled = true;
+    }
 
     const items: DownloadItem[] = this.stories.map((story) => {
       const ext = story.type === 'video' ? 'mp4' : 'jpg';
@@ -499,8 +521,22 @@ export class StoryLightbox {
       return { url: story.url, filepath };
     });
 
-    console.log(`[Downplaygram] Lightbox: batch downloading ${items.length} stories...`);
-    await downloadBatch(items, 500);
+    const res = await downloadBatch(items, 500, (current, total) => {
+      if (btn) {
+        btn.innerHTML = `${iconSpinner(15, '#ffffff')} ${current}/${total}`;
+      }
+    });
+
+    if (btn) {
+      btn.innerHTML =
+        res.successful > 0
+          ? `${iconSuccess(16, '#22c55e')} ${res.successful}/${items.length}`
+          : `${iconError(16, '#ef4444')} Gagal`;
+      setTimeout(() => {
+        btn.innerHTML = origHtml;
+        btn.disabled = false;
+      }, 1800);
+    }
   }
 
   private clearModal() {
@@ -523,13 +559,13 @@ export class StoryLightbox {
     modal.innerHTML = `
       <div class="header">
         <div class="user-info">
-          <span style="color: #315B8C; display: flex; align-items: center;">${iconGhost(16, '#315B8C')}</span>
+          <span style="color: #5b8ec7; display: flex; align-items: center;">${iconGhost(16, '#5b8ec7')}</span>
           <span class="username-text">@${this.username}</span>
         </div>
         <button class="close-btn" id="modal-close-btn" title="Tutup">${iconClose(18, '#a1a1aa')}</button>
       </div>
       <div class="state-container">
-        <div style="margin-bottom: 4px;">${iconSpinner(28, '#315B8C')}</div>
+        <div style="margin-bottom: 4px;">${iconSpinner(28, '#5b8ec7')}</div>
         <div class="state-title">${message}</div>
         <div class="state-subtitle">Mengambil data story secara aman tanpa mengirimkan seen beacon ke server target.</div>
       </div>
@@ -549,24 +585,36 @@ export class StoryLightbox {
 
     let title = 'Terjadi Kesalahan';
     let errorIconSvg = iconAlertCircle(36, '#f59e0b');
+    let showRetry = true;
 
     if (err instanceof AnonymousError) {
       switch (err.code) {
         case 'PRIVATE_RESTRICTED':
           errorIconSvg = iconLock(36, '#f59e0b');
           title = 'Akun Privat';
+          showRetry = false;
           break;
         case 'NO_STORIES':
           errorIconSvg = iconInbox(36, '#94a3b8');
           title = 'Tidak Ada Story';
+          showRetry = false;
           break;
         case 'NOT_FOUND':
           errorIconSvg = iconSearchOff(36, '#ef4444');
           title = 'Akun Tidak Ditemukan';
+          showRetry = false;
           break;
         case 'AUTH_FAILED':
           errorIconSvg = iconKey(36, '#ec4899');
           title = 'Koneksi Sesi Bermasalah';
+          break;
+        case 'RATE_LIMITED':
+          errorIconSvg = iconAlertCircle(36, '#f59e0b');
+          title = 'Permintaan Dibatasi Sementara';
+          break;
+        case 'NETWORK_ERROR':
+          errorIconSvg = iconAlertCircle(36, '#ef4444');
+          title = 'Gagal Memuat Story';
           break;
       }
     }
@@ -578,7 +626,7 @@ export class StoryLightbox {
     modal.innerHTML = `
       <div class="header">
         <div class="user-info">
-          <span style="color: #315B8C; display: flex; align-items: center;">${iconGhost(16, '#315B8C')}</span>
+          <span style="color: #5b8ec7; display: flex; align-items: center;">${iconGhost(16, '#5b8ec7')}</span>
           <span class="username-text">@${this.username}</span>
         </div>
         <button class="close-btn" id="modal-close-btn" title="Tutup">${iconClose(18, '#a1a1aa')}</button>
@@ -589,17 +637,21 @@ export class StoryLightbox {
         </div>
         <div class="state-title" style="font-size: 16px; font-weight: 600; letter-spacing: -0.2px;">${title}</div>
         <div class="state-subtitle" style="color: #a1a1aa; font-size: 13px; line-height: 1.5; max-width: 320px;">${message}</div>
-        <button class="btn-state-close" id="btn-empty-close">Tutup</button>
+        <div class="state-actions">
+          ${showRetry ? `<button class="btn-state-retry" id="btn-retry-fetch">${iconRefresh(14, '#ffffff')} Coba Lagi</button>` : ''}
+          <button class="btn-state-close" id="btn-empty-close">Tutup</button>
+        </div>
       </div>
     `;
 
     modal.querySelector('#modal-close-btn')?.addEventListener('click', () => this.close());
     modal.querySelector('#btn-empty-close')?.addEventListener('click', () => this.close());
+    modal.querySelector('#btn-retry-fetch')?.addEventListener('click', () => {
+      if (this.username) {
+        this.fetchAndOpen(this.username);
+      }
+    });
     this.shadow.appendChild(modal);
-  }
-
-  private renderEmpty(message: string) {
-    this.renderError(new AnonymousError(message, 'NO_STORIES'));
   }
 
   private renderPlayer() {
@@ -616,7 +668,6 @@ export class StoryLightbox {
     const currentItem = this.stories[this.currentIndex];
     if (!currentItem) return;
 
-    // Build Progress Indicators
     const progressBarsHtml = this.stories
       .map((_, i) => {
         let fillClass = '';
@@ -635,7 +686,7 @@ export class StoryLightbox {
     modal.innerHTML = `
       <div class="header">
         <div class="user-info">
-          ${this.userAvatarUrl ? `<img class="user-avatar" src="${this.userAvatarUrl}" alt="${this.username}" />` : `<span style="color: #315B8C; display: flex; align-items: center;">${iconGhost(18, '#315B8C')}</span>`}
+          ${this.userAvatarUrl ? `<img class="user-avatar" src="${this.userAvatarUrl}" alt="${this.username}" />` : `<span style="color: #5b8ec7; display: flex; align-items: center;">${iconGhost(18, '#5b8ec7')}</span>`}
           <div class="username-meta">
             <div class="username-row">
               <span class="username-text">@${this.username}</span>
@@ -686,7 +737,7 @@ export class StoryLightbox {
     `;
 
     modal.querySelector('#player-close-btn')?.addEventListener('click', () => this.close());
-    const refreshBtn = (modal.querySelector('#anon-refresh-btn') || modal.querySelector('#player-refresh-btn')) as HTMLButtonElement | null;
+    const refreshBtn = modal.querySelector('#anon-refresh-btn') as HTMLButtonElement | null;
     refreshBtn?.addEventListener('click', async (e) => {
       e.stopPropagation();
       if (refreshBtn) refreshBtn.style.transform = 'rotate(180deg)';
@@ -710,25 +761,20 @@ export class StoryLightbox {
     modal.querySelector('#click-prev')?.addEventListener('click', () => this.prev());
     modal.querySelector('#click-next')?.addEventListener('click', () => this.next());
 
-    const dlActiveBtn = modal.querySelector('#dl-active-btn') as HTMLElement;
+    const dlActiveBtn = modal.querySelector('#dl-active-btn') as HTMLButtonElement;
     dlActiveBtn?.addEventListener('click', async () => {
-      dlActiveBtn.style.opacity = '0.5';
-      await this.downloadCurrent();
-      dlActiveBtn.style.opacity = '1';
+      await this.downloadCurrent(dlActiveBtn);
     });
 
-    const dlAllBtn = modal.querySelector('#dl-all-btn') as HTMLElement;
+    const dlAllBtn = modal.querySelector('#dl-all-btn') as HTMLButtonElement;
     dlAllBtn?.addEventListener('click', async () => {
-      dlAllBtn.style.opacity = '0.5';
-      await this.downloadAll();
-      dlAllBtn.style.opacity = '1';
+      await this.downloadAll(dlAllBtn);
     });
 
     this.shadow.appendChild(modal);
   }
 }
 
-// Global Singleton Instance
 let lightboxInstance: StoryLightbox | null = null;
 
 export function getStoryLightbox(): StoryLightbox {
@@ -745,4 +791,3 @@ export function openGhostLightbox(username: string): void {
 export function openAnonymousLightbox(username: string): void {
   openGhostLightbox(username);
 }
-

@@ -1,54 +1,119 @@
 /**
  * Downplaygram Feed & Carousel Post Injector
- * Decoupled permalink batch fetcher and direct active slide sniffer.
+ * Supports Feed articles, standalone /p/ pages, and post modal dialogs.
+ * Prioritizes GraphQL/SSR intercepted media cache, falling back to authenticated API & DOM sniffer.
  */
 
 import {
   extractPostShortcode,
   fetchAllMediaFromPostLink,
   extractDirectActiveMediaFromDOM,
+  extractUsernameFromPostElement,
+  getPreciseActiveSlideIndex,
+  getRealSlideCounts,
+  isDashChunk,
 } from '../../lib/media-sniffer';
+import { getHydratedCache, postMediaCache, storyMediaCache } from '../../lib/media-cache';
 import { safeSendMessage } from '../../lib/runtime';
+import { sanitizeUsername } from '../../lib/sanitizer';
+import { showDownloadToast } from '../../lib/downloader';
 import { iconSpinner, iconSuccess, iconError, iconDownload } from '../../ui/icons';
 import { SYSTEM_FONT_FAMILY, injectGlobalThemeStyles } from '../../ui/theme';
 
+let activeFeedPopupCloser: (() => void) | null = null;
+let isFeedOutsideClickBound = false;
+
+function ensureFeedOutsideClickListener(): void {
+  if (isFeedOutsideClickBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+    return;
+  }
+  isFeedOutsideClickBound = true;
+  document.addEventListener('click', (e) => {
+    const target = e.target as Node | null;
+    const openPopups = document.querySelectorAll<HTMLElement>('.downplaygram-carousel-popup');
+    openPopups.forEach((popup) => {
+      if (popup.style.display === 'flex' && popup.parentElement && (!target || !popup.parentElement.contains(target))) {
+        popup.style.display = 'none';
+      }
+    });
+  });
+}
+
+function findSaveOrActionAnchor(post: HTMLElement): HTMLElement | null {
+  // 1. Save/Bookmark icon (both unsaved and already-saved states: Save/Remove/Simpan/Hapus)
+  const saveEl = post.querySelector<HTMLElement>(
+    [
+      'svg[aria-label*="Save"]',
+      'svg[aria-label*="Simpan"]',
+      'svg[aria-label*="Bookmark"]',
+      'svg[aria-label*="Remove"]',
+      'svg[aria-label*="Hapus"]',
+      'button[aria-label*="Save"]',
+      'button[aria-label*="Simpan"]',
+      'button[aria-label*="Remove"]',
+      'div[role="button"][aria-label*="Save"]',
+      'div[role="button"][aria-label*="Remove"]',
+    ].join(', ')
+  );
+
+  if (saveEl) {
+    const wrapper = saveEl.closest<HTMLElement>('div[role="button"], button') || saveEl.parentElement;
+    if (wrapper && wrapper.parentElement) {
+      return wrapper;
+    }
+  }
+
+  // 2. Fallback: find Share/Comment action bar and return rightmost button wrapper
+  const shareOrComment = post.querySelector<HTMLElement>(
+    'svg[aria-label*="Share"], svg[aria-label*="Bagikan"], svg[aria-label*="Comment"], svg[aria-label*="Komentar"]'
+  );
+  if (shareOrComment) {
+    const btn = shareOrComment.closest<HTMLElement>('div[role="button"], button');
+    const row = btn?.parentElement?.parentElement || btn?.parentElement;
+    if (row && row.lastElementChild instanceof HTMLElement) {
+      return row.lastElementChild;
+    }
+  }
+
+  return null;
+}
+
 export function injectFeedButtons(): void {
-  // Hindari injeksi di halaman stories
   if (typeof window !== 'undefined' && window.location?.pathname?.startsWith('/stories/')) {
     return;
   }
 
-  const posts = document.querySelectorAll<HTMLElement>('article');
+  ensureFeedOutsideClickListener();
 
-  posts.forEach((post) => {
+  const articles = Array.from(document.querySelectorAll<HTMLElement>('article'));
+  const standaloneDialogs = Array.from(document.querySelectorAll<HTMLElement>('div[role="dialog"]')).filter(
+    (dialog) =>
+      !dialog.querySelector('article') &&
+      Boolean(dialog.querySelector('a[href*="/p/"], a[href*="/reel/"], time, img, video'))
+  );
+
+  const postContainers = [...articles, ...standaloneDialogs];
+
+  postContainers.forEach((post) => {
     if (post.getAttribute('data-downplaygram-done') === 'true') return;
 
-    // Temukan ikon simpan / bookmark di baris aksi (mendukung berbagai bahasa)
-    const saveSvg = post.querySelector(
-      'svg[aria-label*="Save"], svg[aria-label*="Simpan"], svg[aria-label*="Bookmark"]'
-    );
-    if (!saveSvg) return;
+    const actionWrapper = findSaveOrActionAnchor(post);
+    if (!actionWrapper || !actionWrapper.parentElement) return;
 
-    const saveBtnWrapper: HTMLElement | null =
-      saveSvg.closest<HTMLElement>('div[role="button"], button') || saveSvg.parentElement;
-
-    if (!saveBtnWrapper || !saveBtnWrapper.parentElement) return;
-
-    // Cegah duplikasi tombol pada post yang sama
     if (
       post.querySelector('.downplaygram-feed-container') ||
-      saveBtnWrapper.parentElement.querySelector('.downplaygram-feed-container')
+      actionWrapper.parentElement.querySelector('.downplaygram-feed-container')
     ) {
       post.setAttribute('data-downplaygram-done', 'true');
       return;
     }
 
-    const parentRow = saveBtnWrapper.parentElement;
+    const parentRow = actionWrapper.parentElement;
     parentRow.style.display = 'inline-flex';
     parentRow.style.alignItems = 'center';
     parentRow.style.flexDirection = 'row';
 
-    attachFeedDownloadButton(post, saveBtnWrapper);
+    attachFeedDownloadButton(post, actionWrapper);
     post.setAttribute('data-downplaygram-done', 'true');
   });
 }
@@ -65,9 +130,6 @@ export function createFeedDownloadButton(): HTMLButtonElement {
   dlBtn.setAttribute('title', 'Unduh Media (Downplaygram)');
   dlBtn.title = 'Unduh Media (Downplaygram)';
 
-  // Menggunakan 'color: inherit' dan 'currentColor':
-  // Di Dark Mode IG: Parent color bernilai putih (#fff) -> Ikon otomatis putih.
-  // Di Light Mode IG: Parent color bernilai hitam/abu (#262626) -> Ikon otomatis hitam.
   dlBtn.style.cssText = `
     display: inline-flex !important;
     align-items: center !important;
@@ -87,18 +149,28 @@ export function createFeedDownloadButton(): HTMLButtonElement {
 
   dlBtn.innerHTML = iconDownload(24, 'currentColor');
 
-  dlBtn.onmouseenter = () => { dlBtn.style.opacity = '0.65'; };
-  dlBtn.onmouseleave = () => { dlBtn.style.opacity = '1'; dlBtn.style.transform = 'scale(1)'; };
-  dlBtn.onmousedown = () => { dlBtn.style.transform = 'scale(0.92)'; };
-  dlBtn.onmouseup = () => { dlBtn.style.transform = 'scale(1)'; };
+  dlBtn.onmouseenter = () => {
+    dlBtn.style.opacity = '0.65';
+  };
+  dlBtn.onmouseleave = () => {
+    dlBtn.style.opacity = '1';
+    dlBtn.style.transform = 'scale(1)';
+  };
+  dlBtn.onmousedown = () => {
+    dlBtn.style.transform = 'scale(0.92)';
+  };
+  dlBtn.onmouseup = () => {
+    dlBtn.style.transform = 'scale(1)';
+  };
 
   return dlBtn;
 }
 
-function attachFeedDownloadButton(post: HTMLElement, saveBtnWrapper: HTMLElement): void {
+function attachFeedDownloadButton(post: HTMLElement, actionWrapper: HTMLElement): void {
   const container = document.createElement('div');
   container.className = 'downplaygram-feed-container downplaygram-feed-btn downplaygram-btn-container';
-  container.style.cssText = `position: relative; display: inline-flex; align-items: center; justify-content: center; margin-right: 12px;`;
+  container.style.cssText =
+    'position: relative; display: inline-flex; align-items: center; justify-content: center; margin-right: 12px;';
 
   const mainBtn = createFeedDownloadButton();
 
@@ -108,14 +180,14 @@ function attachFeedDownloadButton(post: HTMLElement, saveBtnWrapper: HTMLElement
     position: absolute !important;
     bottom: calc(100% + 8px) !important;
     right: 0 !important;
-    background: var(--dpg-surface, #1b2633) !important;
-    border: 1px solid var(--dpg-border, rgba(49, 91, 140, 0.3)) !important;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25) !important;
+    background: rgba(17, 17, 19, 0.96) !important;
+    border: 1px solid rgba(255, 255, 255, 0.12) !important;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5) !important;
     border-radius: 12px !important;
-    padding: 8px !important;
+    padding: 6px !important;
     display: none;
     flex-direction: column !important;
-    gap: 4px !important;
+    gap: 2px !important;
     min-width: 220px !important;
     z-index: 10000 !important;
     font-family: ${SYSTEM_FONT_FAMILY} !important;
@@ -130,38 +202,34 @@ function attachFeedDownloadButton(post: HTMLElement, saveBtnWrapper: HTMLElement
   mainBtn.onclick = async (e) => {
     e.stopPropagation();
 
-    // Deteksi apakah post ini adalah Carousel
     const isCarousel = checkIfCarousel(post);
 
     if (!isCarousel) {
-      // Post Single: Langsung eksekusi download tanpa pop-up
       closePopup();
       await handleDownloadSinglePost(post, mainBtn);
     } else {
-      // Post Carousel: Tampilkan menu pop-up opsi
       if (popupMenu.style.display === 'flex') {
         closePopup();
       } else {
+        activeFeedPopupCloser?.();
+        activeFeedPopupCloser = closePopup;
         renderFeedPopupOptions(post, popupMenu, closePopup, mainBtn);
         popupMenu.style.display = 'flex';
       }
     }
   };
 
-  // Tutup menu jika klik di luar
-  document.addEventListener('click', (e) => {
-    if (!container.contains(e.target as Node)) {
-      closePopup();
-    }
-  });
-
   container.appendChild(mainBtn);
   container.appendChild(popupMenu);
 
-  saveBtnWrapper.parentElement!.insertBefore(container, saveBtnWrapper);
+  actionWrapper.parentElement!.insertBefore(container, actionWrapper);
 }
 
 function checkIfCarousel(post: HTMLElement): boolean {
+  const shortcode = extractPostShortcode(post);
+  if (shortcode && postMediaCache.get(shortcode)?.isCarousel) {
+    return true;
+  }
   return Boolean(
     post.querySelector(
       'button[aria-label*="Next"], button[aria-label*="Selanjutnya"], div[role="tablist"], div._acnb, ul li + li'
@@ -177,46 +245,42 @@ function renderFeedPopupOptions(
 ): void {
   popup.innerHTML = '';
 
-  // OPSI 1: UNDUH SLIDE AKTIF
   const btnActive = document.createElement('button');
   btnActive.type = 'button';
   btnActive.style.cssText = getOptionStyle();
   btnActive.innerHTML = `
-    <div style="display: flex; align-items: center; gap: 10px; width: 100%; color: var(--dpg-text-primary, #F5EBDD); font-family: ${SYSTEM_FONT_FAMILY};">
+    <div style="display: flex; align-items: center; gap: 10px; width: 100%; color: #fafafa; font-family: ${SYSTEM_FONT_FAMILY};">
       ${iconDownload(18, 'currentColor')}
       <span style="font-size: 13px; font-weight: 500; line-height: 1.2;">Unduh slide yang tampil</span>
     </div>
   `;
   btnActive.onmouseenter = () => {
-    btnActive.style.background = 'rgba(49, 91, 140, 0.2)';
+    btnActive.style.background = 'rgba(91, 142, 199, 0.22)';
   };
   btnActive.onmouseleave = () => {
     btnActive.style.background = 'transparent';
   };
-
   btnActive.onclick = async (e) => {
     e.stopPropagation();
     closePopup();
     await handleDownloadActiveSlide(post, btn);
   };
 
-  // OPSI 2: UNDUH SEMUA SLIDE MELALUI LINK POSTINGAN
   const btnAll = document.createElement('button');
   btnAll.type = 'button';
   btnAll.style.cssText = getOptionStyle();
   btnAll.innerHTML = `
-    <div style="display: flex; align-items: center; gap: 10px; width: 100%; color: var(--dpg-text-primary, #F5EBDD); font-family: ${SYSTEM_FONT_FAMILY};">
+    <div style="display: flex; align-items: center; gap: 10px; width: 100%; color: #fafafa; font-family: ${SYSTEM_FONT_FAMILY};">
       ${iconDownload(18, 'currentColor')}
       <span style="font-size: 13px; font-weight: 500; line-height: 1.2;">Unduh semua media</span>
     </div>
   `;
   btnAll.onmouseenter = () => {
-    btnAll.style.background = 'rgba(49, 91, 140, 0.2)';
+    btnAll.style.background = 'rgba(91, 142, 199, 0.22)';
   };
   btnAll.onmouseleave = () => {
     btnAll.style.background = 'transparent';
   };
-
   btnAll.onclick = async (e) => {
     e.stopPropagation();
     closePopup();
@@ -228,6 +292,55 @@ function renderFeedPopupOptions(
 }
 
 /**
+ * Checks cache (GraphQL/SSR) first, then falls back to Instagram media API for a shortcode.
+ */
+async function resolvePostDataForShortcode(
+  shortcode: string | null,
+  expectedMinSlides = 1
+): Promise<{ username: string; items: Array<{ url: string; ext: 'mp4' | 'jpg'; index: number }> } | null> {
+  if (!shortcode) return null;
+  getHydratedCache();
+
+  const cachedPost = postMediaCache.get(shortcode);
+  if (cachedPost && cachedPost.items.length >= expectedMinSlides) {
+    return {
+      username: cachedPost.username,
+      items: cachedPost.items.map((it, idx) => ({
+        url: it.url,
+        ext: it.ext,
+        index: idx + 1,
+      })),
+    };
+  }
+
+  const apiData = await fetchAllMediaFromPostLink(shortcode);
+  if (apiData && apiData.items.length > 0) {
+    return apiData;
+  }
+
+  if (cachedPost && cachedPost.items.length > 0) {
+    return {
+      username: cachedPost.username,
+      items: cachedPost.items.map((it, idx) => ({
+        url: it.url,
+        ext: it.ext,
+        index: idx + 1,
+      })),
+    };
+  }
+
+  const cachedMedia = storyMediaCache.get(shortcode);
+  if (cachedMedia?.url) {
+    return {
+      username: cachedMedia.username,
+      items: [{ url: cachedMedia.url, ext: cachedMedia.ext, index: 1 }],
+    };
+  }
+
+  return null;
+}
+
+/**
  * Menangani pengunduhan postingan tunggal (Video Feed, Reels di Beranda, atau Foto Tunggal)
  */
 export async function handleDownloadSinglePost(post: HTMLElement, btn: HTMLButtonElement): Promise<void> {
@@ -236,42 +349,46 @@ export async function handleDownloadSinglePost(post: HTMLElement, btn: HTMLButto
   btn.disabled = true;
 
   const shortcode = extractPostShortcode(post);
-  const userEl = post.querySelector<HTMLElement>('header a, a[role="link"]');
-  const fallbackUsername = userEl?.textContent?.trim() || 'instagram_user';
+  const fallbackUsername = extractUsernameFromPostElement(post, 'instagram_user');
 
   try {
-    // 1. STRATEGI UTAMA: Gunakan API resmi via Shortcode (100% Berhasil untuk Video/Reels & Foto)
+    // 1. Cache / API via Shortcode
     if (shortcode) {
-      const postData = await fetchAllMediaFromPostLink(shortcode);
-      if (postData && postData.items.length > 0) {
-        const item = postData.items[0];
-        if (item) {
-          const downloadPath = `Downplaygram/${postData.username}/posts/${shortcode}_${Date.now()}.${item.ext}`;
+      const postData = await resolvePostDataForShortcode(shortcode, 1);
+      const item = postData?.items?.[0];
+      if (postData && item?.url) {
+        const safeUser = sanitizeUsername(postData.username || fallbackUsername);
+        const downloadPath = `Downplaygram/${safeUser}/posts/${shortcode}_${Date.now()}.${item.ext}`;
 
-          await safeSendMessage({
-            action: 'DOWNLOAD_MEDIA',
-            payload: {
-              url: item.url,
-              filename: downloadPath,
-              filepath: downloadPath,
-            },
-          });
+        const res = await safeSendMessage<{ success?: boolean; error?: string }>({
+          action: 'DOWNLOAD_MEDIA',
+          payload: {
+            url: item.url,
+            filename: downloadPath,
+            filepath: downloadPath,
+          },
+        });
 
+        if (res && res.success === false) {
+          btn.innerHTML = iconError(18, '#ef4444');
+          showDownloadToast(`Gagal mengunduh: ${res.error || 'Error Chrome downloads'}`, 'error');
+        } else {
           btn.innerHTML = iconSuccess(18, '#22c55e');
-          setTimeout(() => {
-            btn.innerHTML = orig;
-            btn.disabled = false;
-          }, 1500);
-          return;
         }
+        setTimeout(() => {
+          btn.innerHTML = orig;
+          btn.disabled = false;
+        }, 1500);
+        return;
       }
     }
 
-    // 2. STRATEGI CADANGAN: Ambil dari DOM jika offline atau API limit (Hanya untuk foto)
+    // 2. Cadangan: Ambil dari DOM
     const domMedia = extractDirectActiveMediaFromDOM(post);
     if (domMedia && domMedia.url) {
-      const downloadPath = `Downplaygram/${fallbackUsername}/posts/post_${Date.now()}.${domMedia.ext}`;
-      await safeSendMessage({
+      const safeUser = sanitizeUsername(fallbackUsername);
+      const downloadPath = `Downplaygram/${safeUser}/posts/post_${Date.now()}.${domMedia.ext}`;
+      const res = await safeSendMessage<{ success?: boolean; error?: string }>({
         action: 'DOWNLOAD_MEDIA',
         payload: {
           url: domMedia.url,
@@ -280,7 +397,12 @@ export async function handleDownloadSinglePost(post: HTMLElement, btn: HTMLButto
         },
       });
 
-      btn.innerHTML = iconSuccess(18, '#22c55e');
+      if (res && res.success === false) {
+        btn.innerHTML = iconError(18, '#ef4444');
+        showDownloadToast(`Gagal mengunduh: ${res.error || 'Error Chrome downloads'}`, 'error');
+      } else {
+        btn.innerHTML = iconSuccess(18, '#22c55e');
+      }
       setTimeout(() => {
         btn.innerHTML = orig;
         btn.disabled = false;
@@ -288,17 +410,46 @@ export async function handleDownloadSinglePost(post: HTMLElement, btn: HTMLButto
       return;
     }
 
-    // Jika kedua strategi gagal
+    // 3. Cadangan terakhir untuk video blob: background webRequest sniffer
+    const hasVideo = Boolean(post.querySelector?.('video'));
+    if (hasVideo) {
+      const bgMedia = await safeSendMessage<{ url?: string } | null>({
+        action: 'GET_BACKGROUND_SNIFFED_MEDIA',
+      });
+      if (bgMedia?.url && !isDashChunk(bgMedia.url) && !bgMedia.url.startsWith('blob:')) {
+        const safeUser = sanitizeUsername(fallbackUsername);
+        const downloadPath = `Downplaygram/${safeUser}/posts/${shortcode || 'post'}_${Date.now()}.mp4`;
+        const res = await safeSendMessage<{ success?: boolean; error?: string }>({
+          action: 'DOWNLOAD_MEDIA',
+          payload: { url: bgMedia.url, filename: downloadPath, filepath: downloadPath },
+        });
+        if (res && res.success === false) {
+          btn.innerHTML = iconError(18, '#ef4444');
+        } else {
+          btn.innerHTML = iconSuccess(18, '#22c55e');
+        }
+        setTimeout(() => {
+          btn.innerHTML = orig;
+          btn.disabled = false;
+        }, 1500);
+        return;
+      }
+    }
+
     console.warn('[Downplaygram] Gagal mengekstrak postingan tunggal.');
     btn.innerHTML = iconError(18, '#ef4444');
+    showDownloadToast('Media postingan belum siap. Coba putar video atau scroll sedikit.', 'error');
     setTimeout(() => {
       btn.innerHTML = orig;
       btn.disabled = false;
     }, 1500);
   } catch (err) {
     console.error('[Downplaygram] Error downloading single post:', err);
-    btn.innerHTML = orig;
-    btn.disabled = false;
+    btn.innerHTML = iconError(18, '#ef4444');
+    setTimeout(() => {
+      btn.innerHTML = orig;
+      btn.disabled = false;
+    }, 1500);
   }
 }
 
@@ -311,14 +462,13 @@ export async function handleDownloadActiveSlide(post: HTMLElement, btn: HTMLButt
   btn.disabled = true;
 
   try {
-    // 1. Coba ambil dari DOM (berhasil jika slide berupa foto)
+    // 1. Coba ambil langsung dari DOM (cepat & akurat untuk foto dan video non-blob)
     const domMedia = extractDirectActiveMediaFromDOM(post);
     if (domMedia && domMedia.url) {
-      const userEl = post.querySelector<HTMLElement>('header a, a[role="link"]');
-      const username = userEl?.textContent?.trim() || 'instagram_user';
-      const downloadPath = `Downplaygram/${username}/posts/slide_${Date.now()}.${domMedia.ext}`;
+      const safeUser = sanitizeUsername(extractUsernameFromPostElement(post, 'instagram_user'));
+      const downloadPath = `Downplaygram/${safeUser}/posts/slide_${Date.now()}.${domMedia.ext}`;
 
-      await safeSendMessage({
+      const res = await safeSendMessage<{ success?: boolean; error?: string }>({
         action: 'DOWNLOAD_MEDIA',
         payload: {
           url: domMedia.url,
@@ -327,7 +477,12 @@ export async function handleDownloadActiveSlide(post: HTMLElement, btn: HTMLButt
         },
       });
 
-      btn.innerHTML = iconSuccess(18, '#22c55e');
+      if (res && res.success === false) {
+        btn.innerHTML = iconError(18, '#ef4444');
+        showDownloadToast(`Gagal mengunduh slide: ${res.error || 'Error Chrome downloads'}`, 'error');
+      } else {
+        btn.innerHTML = iconSuccess(18, '#22c55e');
+      }
       setTimeout(() => {
         btn.innerHTML = orig;
         btn.disabled = false;
@@ -335,26 +490,43 @@ export async function handleDownloadActiveSlide(post: HTMLElement, btn: HTMLButt
       return;
     }
 
-    // 2. Jika DOM me-return null (artinya slide aktif adalah VIDEO bertipe blob):
-    // Tarik via API permalink postingan
+    // 2. Slide aktif adalah video MSE (blob:) atau di luar DOM sederhana: tarik via cache/API
     const shortcode = extractPostShortcode(post);
     if (shortcode) {
-      const postData = await fetchAllMediaFromPostLink(shortcode);
+      const postData = await resolvePostDataForShortcode(shortcode, 1);
       if (postData && postData.items.length > 0) {
-        // Ambil video dari list item
-        const videoItem = postData.items.find((it) => it.ext === 'mp4') || postData.items[0];
-        if (videoItem) {
-          const downloadPath = `Downplaygram/${postData.username}/posts/${shortcode}_${Date.now()}.${videoItem.ext}`;
-          await safeSendMessage({
+        const hasDomSlideSignals = Boolean(
+          post.querySelectorAll?.('ul li, div._acnb, div[role="tablist"] > *, img, video')?.length
+        );
+        let chosenItem = postData.items.find((it) => it.ext === 'mp4') || postData.items[0];
+        if (hasDomSlideSignals) {
+          const idx = getPreciseActiveSlideIndex(
+            post,
+            postData.items.map((it, i) => ({ url: it.url, ext: it.ext, index: i }))
+          );
+          if (idx >= 0 && idx < postData.items.length && postData.items[idx]) {
+            chosenItem = postData.items[idx];
+          }
+        }
+
+        if (chosenItem?.url) {
+          const safeUser = sanitizeUsername(postData.username || 'instagram_user');
+          const downloadPath = `Downplaygram/${safeUser}/posts/${shortcode}_${Date.now()}.${chosenItem.ext}`;
+          const res = await safeSendMessage<{ success?: boolean; error?: string }>({
             action: 'DOWNLOAD_MEDIA',
             payload: {
-              url: videoItem.url,
+              url: chosenItem.url,
               filename: downloadPath,
               filepath: downloadPath,
             },
           });
 
-          btn.innerHTML = iconSuccess(18, '#22c55e');
+          if (res && res.success === false) {
+            btn.innerHTML = iconError(18, '#ef4444');
+            showDownloadToast(`Gagal mengunduh slide: ${res.error || 'Error Chrome downloads'}`, 'error');
+          } else {
+            btn.innerHTML = iconSuccess(18, '#22c55e');
+          }
           setTimeout(() => {
             btn.innerHTML = orig;
             btn.disabled = false;
@@ -366,14 +538,18 @@ export async function handleDownloadActiveSlide(post: HTMLElement, btn: HTMLButt
 
     console.warn('[Downplaygram] Gagal mengekstrak slide aktif carousel.');
     btn.innerHTML = iconError(18, '#ef4444');
+    showDownloadToast('Slide aktif tidak dapat diekstrak.', 'error');
     setTimeout(() => {
       btn.innerHTML = orig;
       btn.disabled = false;
     }, 1500);
   } catch (err) {
     console.error('[Downplaygram] Download active slide error:', err);
-    btn.innerHTML = orig;
-    btn.disabled = false;
+    btn.innerHTML = iconError(18, '#ef4444');
+    setTimeout(() => {
+      btn.innerHTML = orig;
+      btn.disabled = false;
+    }, 1500);
   }
 }
 
@@ -391,6 +567,7 @@ async function handleDownloadAllViaLink(post: HTMLElement, btn: HTMLButtonElemen
   if (!shortcode) {
     console.warn('[Downplaygram] Tidak dapat menemukan shortcode postingan.');
     btn.innerHTML = iconError(18, '#ef4444');
+    showDownloadToast('Shortcode postingan tidak ditemukan.', 'error');
     setTimeout(() => {
       btn.innerHTML = orig;
       btn.disabled = false;
@@ -398,10 +575,12 @@ async function handleDownloadAllViaLink(post: HTMLElement, btn: HTMLButtonElemen
     return;
   }
 
-  const postData = await fetchAllMediaFromPostLink(shortcode);
+  const { totalSlides } = getRealSlideCounts(post, postMediaCache.get(shortcode) || null);
+  const postData = await resolvePostDataForShortcode(shortcode, Math.max(2, totalSlides));
   if (!postData || !postData.items || postData.items.length === 0) {
     console.warn('[Downplaygram] Gagal memuat metadata media dari server.');
     btn.innerHTML = iconError(18, '#ef4444');
+    showDownloadToast('Gagal memuat semua slide carousel dari server Instagram.', 'error');
     setTimeout(() => {
       btn.innerHTML = orig;
       btn.disabled = false;
@@ -411,6 +590,9 @@ async function handleDownloadAllViaLink(post: HTMLElement, btn: HTMLButtonElemen
 
   const timestamp = Date.now();
   const total = postData.items.length;
+  const safeUser = sanitizeUsername(postData.username || 'instagram_user');
+  let successful = 0;
+  let failed = 0;
 
   try {
     for (let i = 0; i < total; i++) {
@@ -423,27 +605,50 @@ async function handleDownloadAllViaLink(post: HTMLElement, btn: HTMLButtonElemen
         </div>
       `;
 
-      await safeSendMessage({
+      const filename = `Downplaygram/${safeUser}/posts/${shortcode}_${timestamp}_slide${item.index}.${item.ext}`;
+      const res = await safeSendMessage<{ success?: boolean }>({
         action: 'DOWNLOAD_MEDIA',
         payload: {
           url: item.url,
-          filename: `Downplaygram/${postData.username}/posts/${shortcode}_${timestamp}_slide${item.index}.${item.ext}`,
+          filename,
+          filepath: filename,
         },
       });
 
-      // Jeda 400ms agar browser Chrome tidak mencekik antrean unduhan
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      if (res && res.success === false) {
+        failed++;
+      } else if (res) {
+        successful++;
+      } else {
+        failed++;
+      }
+
+      if (i < total - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
     }
 
-    btn.innerHTML = iconSuccess(18, '#22c55e');
+    if (successful === 0 && failed > 0) {
+      btn.innerHTML = iconError(18, '#ef4444');
+      showDownloadToast(`Gagal mengunduh ${total} media carousel.`, 'error');
+    } else {
+      btn.innerHTML = iconSuccess(18, '#22c55e');
+      if (failed > 0) {
+        showDownloadToast(`${successful} berhasil, ${failed} gagal diunduh.`, 'info');
+      }
+    }
+
     setTimeout(() => {
       btn.innerHTML = orig;
       btn.disabled = false;
     }, 2000);
   } catch (err) {
     console.error('[Downplaygram] Batch download error:', err);
-    btn.innerHTML = orig;
-    btn.disabled = false;
+    btn.innerHTML = iconError(18, '#ef4444');
+    setTimeout(() => {
+      btn.innerHTML = orig;
+      btn.disabled = false;
+    }, 2000);
   }
 }
 
@@ -454,7 +659,7 @@ function getOptionStyle(): string {
     gap: 8px !important;
     background: transparent !important;
     border: none !important;
-    color: var(--dpg-text-primary, #F5EBDD) !important;
+    color: #fafafa !important;
     font-family: ${SYSTEM_FONT_FAMILY} !important;
     font-size: 13px !important;
     font-weight: 500 !important;
