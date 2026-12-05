@@ -1,0 +1,31 @@
+{
+  "status": "ok",
+  "user_count": 4,
+  "next_max_id": null,
+  "users": [
+    {
+      "pk": "2003",
+      "username": "page2_userC",
+      "full_name": "Page 2 User C",
+      "profile_pic_url": "https://instagram.fsub.net/p2c.jpg",
+      "is_verified": true,
+      "friendship_status": {
+        "followed_by": true
+      },
+      "has_liked": false,
+      "view_time": 1728002000
+    },
+    {
+      "pk": "2004",
+      "username": "page2_userD",
+      "full_name": "Page 2 User D",
+      "profile_pic_url": null,
+      "is_verified": false,
+      "friendship_status": {
+        "followed_by": false
+      },
+      "has_liked": true,
+      "view_time": 1728002500
+    }
+  ]
+}

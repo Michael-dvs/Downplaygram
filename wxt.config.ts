@@ -13,6 +13,7 @@ export default defineConfig({
       'storage',
       'downloads',
       'webRequest',
+      'cookies',
     ],
     host_permissions: [
       '*://*.instagram.com/*',

@@ -1,0 +1,46 @@
+{
+  "status": "ok",
+  "user_count": 3,
+  "next_max_id": null,
+  "users": [
+    {
+      "pk": "1001",
+      "username": "viewer_alpha",
+      "full_name": "Alpha Viewer",
+      "profile_pic_url": "https://instagram.fsub.net/alpha.jpg",
+      "is_verified": true,
+      "friendship_status": {
+        "followed_by": true,
+        "following": true
+      },
+      "has_liked": true,
+      "view_time": 1728000100
+    },
+    {
+      "pk": "1002",
+      "username": "viewer_beta",
+      "full_name": "Beta Nonfollower",
+      "profile_pic_url": "https://instagram.fsub.net/beta.jpg",
+      "is_verified": false,
+      "friendship_status": {
+        "followed_by": false,
+        "following": false
+      },
+      "has_liked": false,
+      "view_time": 1728000500
+    },
+    {
+      "pk": "1003",
+      "username": "viewer_gamma",
+      "full_name": null,
+      "profile_pic_url": null,
+      "is_verified": false,
+      "friendship_status": {
+        "followed_by": true,
+        "following": false
+      },
+      "has_liked": false,
+      "view_time": 1728001200
+    }
+  ]
+}

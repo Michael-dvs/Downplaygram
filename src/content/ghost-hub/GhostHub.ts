@@ -1,6 +1,6 @@
 /**
  * Downplaygram Floating Ghost Hub
- * Docked Shadow DOM Web Component providing anonymous story previewing and Ghost Mode toggling.
+ * Docked Shadow DOM Web Component providing anonymous story previewing and real-time Ghost Mode toggling.
  */
 
 import { openGhostLightbox } from './lightbox';
@@ -13,11 +13,11 @@ export class GhostHubElement extends HTMLElement {
   private shadow!: ShadowRoot;
   private isExpanded: boolean = false;
   private isGhostActive: boolean = false;
+  private blockedBeaconCount: number = 0;
   private isInitialized: boolean = false;
 
   constructor() {
     super();
-    // Proteksi attachShadow agar hanya dipanggil satu kali
     if (!this.shadow) {
       this.shadow = this.shadowRoot || this.attachShadow({ mode: 'open' });
     }
@@ -27,8 +27,23 @@ export class GhostHubElement extends HTMLElement {
     if (!this.isInitialized) {
       this.isInitialized = true;
       this.initDOM();
+      this.bindExternalSyncEvents();
     }
     await this.syncGhostStatus();
+  }
+
+  private bindExternalSyncEvents() {
+    window.addEventListener('__DOWNPLAYGRAM_GHOST_STATUS_SYNC__', ((e: CustomEvent<{ enabled: boolean }>) => {
+      if (typeof e.detail?.enabled === 'boolean') {
+        this.isGhostActive = e.detail.enabled;
+        this.updateGhostUI();
+      }
+    }) as EventListener);
+
+    window.addEventListener('__DOWNPLAYGRAM_GHOST_BLOCKED__', () => {
+      this.blockedBeaconCount++;
+      this.updateGhostUI();
+    });
   }
 
   private async syncGhostStatus() {
@@ -36,11 +51,23 @@ export class GhostHubElement extends HTMLElement {
       const response = await safeSendMessage<{ enabled?: boolean }>({ action: 'GET_GHOST_STATUS' });
       if (response && typeof response.enabled === 'boolean') {
         this.isGhostActive = response.enabled;
+        this.syncPageFlag(this.isGhostActive);
         this.updateGhostUI();
       }
     } catch (err) {
       console.warn('[Downplaygram] Could not fetch ghost status:', err);
     }
+  }
+
+  private syncPageFlag(enabled: boolean) {
+    try {
+      if (document.documentElement) {
+        document.documentElement.dataset.dpgGhost = enabled ? '1' : '0';
+      }
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('__dpg_ghost_mode__', enabled ? '1' : '0');
+      }
+    } catch {}
   }
 
   private toggleExpand(): void {
@@ -67,13 +94,20 @@ export class GhostHubElement extends HTMLElement {
 
     const desc = this.shadow.querySelector('#toggle-desc');
     if (desc) {
-      desc.textContent = this.isGhostActive ? 'Seen beacons blocked' : 'Normal tracking';
+      if (this.isGhostActive) {
+        desc.textContent =
+          this.blockedBeaconCount > 0
+            ? `Aktif • ${this.blockedBeaconCount} jejak diblokir`
+            : 'Aktif • Seen beacon diblokir';
+      } else {
+        desc.textContent = 'Nonaktif (tampilan normal)';
+      }
     }
 
     const indicator = this.shadow.querySelector('.ghost-status-indicator') as HTMLElement | null;
     if (indicator) {
-      indicator.style.background = this.isGhostActive ? '#315B8C' : '#71717a';
-      indicator.style.boxShadow = this.isGhostActive ? '0 0 8px #315B8C' : 'none';
+      indicator.style.background = this.isGhostActive ? '#5b8ec7' : '#71717a';
+      indicator.style.boxShadow = this.isGhostActive ? '0 0 6px #5b8ec7' : 'none';
     }
   }
 
@@ -81,27 +115,41 @@ export class GhostHubElement extends HTMLElement {
     const nextState = !this.isGhostActive;
     const action = nextState ? 'ENABLE_GHOST_MODE' : 'DISABLE_GHOST_MODE';
 
+    // Update page flag immediately for zero-delay GraphQL blocking
+    this.syncPageFlag(nextState);
+
     try {
-      const response = await safeSendMessage<{ success?: boolean }>({
+      const response = await safeSendMessage<{ success?: boolean; enabled?: boolean }>({
         action,
-        reloadTab: true, // Reload tab so seen beacon event listeners are refreshed
+        reloadTab: false,
       });
 
       if (response && response.success) {
-        this.isGhostActive = nextState;
+        this.isGhostActive = typeof response.enabled === 'boolean' ? response.enabled : nextState;
+        this.syncPageFlag(this.isGhostActive);
+        this.updateGhostUI();
+      } else {
+        this.syncPageFlag(this.isGhostActive);
         this.updateGhostUI();
       }
     } catch (err) {
+      this.syncPageFlag(this.isGhostActive);
+      this.updateGhostUI();
       console.error('[Downplaygram] Error toggling ghost mode:', err);
     }
   }
 
   private fetchTargetStories(rawUsername: string) {
     const cleanUser = sanitizeUsername(rawUsername);
+    const statusEl = this.shadow.querySelector('#search-status') as HTMLElement | null;
     if (!cleanUser || cleanUser === 'anonymous') {
-      alert('Please enter a valid Instagram username.');
+      if (statusEl) {
+        statusEl.textContent = 'Masukkan username Instagram yang valid.';
+        statusEl.style.display = 'block';
+      }
       return;
     }
+    if (statusEl) statusEl.style.display = 'none';
 
     this.collapse();
     openGhostLightbox(cleanUser);
@@ -121,26 +169,21 @@ export class GhostHubElement extends HTMLElement {
           display: flex;
           align-items: center;
           gap: 8px;
-          background: rgba(10, 10, 10, 0.85);
-          backdrop-filter: blur(16px);
-          -webkit-backdrop-filter: blur(16px);
-          border: 1px solid #262626;
+          background: rgba(17, 17, 19, 0.92);
+          backdrop-filter: blur(12px);
+          -webkit-backdrop-filter: blur(12px);
+          border: 1px solid #27272a;
           border-radius: 9999px;
           padding: 8px 14px;
           color: #ffffff;
           cursor: pointer;
-          box-shadow: 0 8px 32px rgba(0, 0, 0, 0.6);
-          transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+          box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+          transition: transform 0.2s ease, border-color 0.2s ease;
         }
 
         .hub-pill:hover {
-          transform: translateY(-2px);
+          transform: translateY(-1px);
           border-color: #3f3f46;
-          box-shadow: 0 12px 36px rgba(0, 0, 0, 0.7);
-        }
-
-        .ghost-icon {
-          font-size: 16px;
         }
 
         .pill-label {
@@ -153,27 +196,24 @@ export class GhostHubElement extends HTMLElement {
           width: 8px;
           height: 8px;
           border-radius: 50%;
-          background: ${this.isGhostActive ? '#315B8C' : '#71717a'};
-          box-shadow: ${this.isGhostActive ? '0 0 8px #315B8C' : 'none'};
+          background: ${this.isGhostActive ? '#5b8ec7' : '#71717a'};
+          box-shadow: ${this.isGhostActive ? '0 0 6px #5b8ec7' : 'none'};
           transition: all 0.2s ease;
         }
 
-        /* Panel Card */
         .hub-card {
           display: none;
           position: absolute;
           bottom: 50px;
           right: 0;
           width: 320px;
-          background: #000000;
-          border: 1px solid #262626;
-          border-radius: 16px;
+          background: #111113;
+          border: 1px solid #27272a;
+          border-radius: 14px;
           padding: 16px;
           flex-direction: column;
           gap: 14px;
           box-shadow: 0 20px 48px rgba(0, 0, 0, 0.85);
-          backdrop-filter: blur(16px);
-          -webkit-backdrop-filter: blur(16px);
           z-index: 100;
         }
 
@@ -185,7 +225,7 @@ export class GhostHubElement extends HTMLElement {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          border-bottom: 1px solid #1c1c1c;
+          border-bottom: 1px solid #27272a;
           padding-bottom: 10px;
         }
 
@@ -207,13 +247,12 @@ export class GhostHubElement extends HTMLElement {
           border: 1px solid #27272a;
         }
 
-        /* Ghost Mode Toggle Section */
         .toggle-row {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          background: #09090b;
-          border: 1px solid #1c1c1c;
+          background: #18181b;
+          border: 1px solid #27272a;
           border-radius: 10px;
           padding: 10px 12px;
         }
@@ -221,6 +260,7 @@ export class GhostHubElement extends HTMLElement {
         .toggle-label-wrap {
           display: flex;
           flex-direction: column;
+          gap: 2px;
         }
 
         .toggle-title {
@@ -231,7 +271,7 @@ export class GhostHubElement extends HTMLElement {
 
         .toggle-desc {
           font-size: 11px;
-          color: #71717a;
+          color: #a1a1aa;
         }
 
         .switch {
@@ -239,6 +279,7 @@ export class GhostHubElement extends HTMLElement {
           display: inline-block;
           width: 44px;
           height: 24px;
+          flex-shrink: 0;
         }
 
         .switch input {
@@ -252,7 +293,7 @@ export class GhostHubElement extends HTMLElement {
           cursor: pointer;
           inset: 0;
           background-color: #27272a;
-          transition: 0.25s ease;
+          transition: 0.2s ease;
           border-radius: 24px;
         }
 
@@ -264,7 +305,7 @@ export class GhostHubElement extends HTMLElement {
           left: 3px;
           bottom: 3px;
           background-color: white;
-          transition: 0.25s ease;
+          transition: 0.2s ease;
           border-radius: 50%;
         }
 
@@ -276,7 +317,6 @@ export class GhostHubElement extends HTMLElement {
           transform: translateX(20px);
         }
 
-        /* Search Section */
         .search-wrap {
           display: flex;
           flex-direction: column;
@@ -307,7 +347,7 @@ export class GhostHubElement extends HTMLElement {
         }
 
         .username-input:focus {
-          border-color: #315B8C;
+          border-color: #5b8ec7;
         }
 
         .search-btn {
@@ -319,7 +359,6 @@ export class GhostHubElement extends HTMLElement {
           font-size: 13px;
           font-weight: 600;
           cursor: pointer;
-          transition: opacity 0.15s ease;
         }
 
         .search-btn:hover {
@@ -328,9 +367,8 @@ export class GhostHubElement extends HTMLElement {
 
         .status-msg {
           display: none;
-          font-size: 12px;
-          color: #315B8C;
-          text-align: center;
+          font-size: 11.5px;
+          color: #f87171;
         }
       </style>
 
@@ -351,7 +389,7 @@ export class GhostHubElement extends HTMLElement {
         <div class="toggle-row">
           <div class="toggle-label-wrap">
             <span class="toggle-title">Ghost Viewing</span>
-            <span class="toggle-desc" id="toggle-desc">${this.isGhostActive ? 'Seen beacons blocked' : 'Normal tracking'}</span>
+            <span class="toggle-desc" id="toggle-desc">${this.isGhostActive ? 'Aktif • Seen beacon diblokir' : 'Nonaktif (tampilan normal)'}</span>
           </div>
           <label class="switch">
             <input type="checkbox" id="ghost-toggle" ${this.isGhostActive ? 'checked' : ''} />
@@ -360,22 +398,21 @@ export class GhostHubElement extends HTMLElement {
         </div>
 
         <div class="search-wrap">
-          <span class="search-label">Anonymous Target Viewer</span>
+          <span class="search-label">Anonymous Story Viewer</span>
           <div class="input-group">
             <input
               type="text"
               class="username-input"
               id="target-input"
-              placeholder="username (e.g. natgeo)"
+              placeholder="username (mis. natgeo)"
             />
-            <button class="search-btn" id="search-btn">View</button>
+            <button class="search-btn" id="search-btn">Lihat</button>
           </div>
           <div class="status-msg" id="search-status"></div>
         </div>
       </div>
     `;
 
-    // Bind event listeners ONCE
     const pill = this.shadow.querySelector('#hub-pill');
     pill?.addEventListener('click', () => {
       this.toggleExpand();
@@ -403,6 +440,7 @@ export class GhostHubElement extends HTMLElement {
 
     searchBtn?.addEventListener('click', triggerSearch);
     targetInput?.addEventListener('keydown', (e) => {
+      e.stopPropagation();
       if (e.key === 'Enter') {
         triggerSearch();
       }

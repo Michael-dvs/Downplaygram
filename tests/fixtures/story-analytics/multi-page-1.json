@@ -1,0 +1,31 @@
+{
+  "status": "ok",
+  "user_count": 4,
+  "next_max_id": "cursor_page_2",
+  "users": [
+    {
+      "pk": "2001",
+      "username": "page1_userA",
+      "full_name": "Page 1 User A",
+      "profile_pic_url": "https://instagram.fsub.net/p1a.jpg",
+      "is_verified": false,
+      "friendship_status": {
+        "followed_by": true
+      },
+      "has_liked": true,
+      "view_time": 1728001000
+    },
+    {
+      "pk": "2002",
+      "username": "page1_userB",
+      "full_name": "Page 1 User B",
+      "profile_pic_url": "https://instagram.fsub.net/p1b.jpg",
+      "is_verified": false,
+      "friendship_status": {
+        "followed_by": false
+      },
+      "has_liked": false,
+      "view_time": 1728001500
+    }
+  ]
+}

@@ -1,25 +1,36 @@
 /**
  * Downplaygram Popup
- * Quick Anonymous View — search & preview any Instagram story without being seen.
+ * Ghost Mode global toggle + Quick Anonymous View launcher.
  */
 
 import { sanitizeUsername } from '../lib/sanitizer';
 import { cleanExpiredAnonymousCache } from '../lib/anonymous-service';
 import { iconGhost, iconSpinner } from '../ui/icons';
 
-// Purge stale 24h cache entries on every popup open
 cleanExpiredAnonymousCache();
 
-// ─── Render UI ────────────────────────────────────────────────────────────────
 const app = document.getElementById('app')!;
 
 app.innerHTML = `
   <div class="header">
     <div class="brand">
-      ${iconGhost(20, '#315B8C')}
+      ${iconGhost(20, '#5b8ec7')}
       <span>Downplaygram</span>
     </div>
     <span class="version">v3.0</span>
+  </div>
+
+  <div class="card ghost-card">
+    <div class="ghost-row">
+      <div class="ghost-text">
+        <span class="card-title">GHOST VIEWING</span>
+        <span class="card-desc" id="popup-ghost-desc">Memeriksa status...</span>
+      </div>
+      <label class="switch" aria-label="Aktifkan Ghost Viewing">
+        <input type="checkbox" id="popup-ghost-toggle" />
+        <span class="slider"></span>
+      </label>
+    </div>
   </div>
 
   <div class="card">
@@ -69,13 +80,40 @@ app.innerHTML = `
   </div>
 `;
 
-// ─── Element Refs ─────────────────────────────────────────────────────────────
+const ghostToggle = document.getElementById('popup-ghost-toggle') as HTMLInputElement;
+const ghostDesc = document.getElementById('popup-ghost-desc') as HTMLElement;
 const form = document.getElementById('anon-form') as HTMLFormElement;
 const usernameInput = document.getElementById('anon-username') as HTMLInputElement;
 const submitBtn = document.getElementById('anon-submit-btn') as HTMLButtonElement;
 const openIgBtn = document.getElementById('btn-open-ig') as HTMLButtonElement;
 
-// ─── Submit Handler ───────────────────────────────────────────────────────────
+function updatePopupGhostUI(enabled: boolean) {
+  ghostToggle.checked = enabled;
+  ghostDesc.textContent = enabled
+    ? 'Aktif • Seen beacon REST & GraphQL diblokir'
+    : 'Nonaktif • Penayangan story normal';
+}
+
+(async () => {
+  try {
+    const res = await chrome.runtime.sendMessage({ action: 'GET_GHOST_STATUS' });
+    updatePopupGhostUI(Boolean(res?.enabled));
+  } catch {
+    updatePopupGhostUI(false);
+  }
+})();
+
+ghostToggle.addEventListener('change', async () => {
+  const next = ghostToggle.checked;
+  const action = next ? 'ENABLE_GHOST_MODE' : 'DISABLE_GHOST_MODE';
+  try {
+    const res = await chrome.runtime.sendMessage({ action, reloadTab: false });
+    updatePopupGhostUI(res?.success ? next : !next);
+  } catch {
+    updatePopupGhostUI(!next);
+  }
+});
+
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
 
@@ -83,48 +121,49 @@ form.addEventListener('submit', async (e) => {
   const username = sanitizeUsername(raw);
   if (!username || username === 'anonymous') return;
 
-  // Set loading state
   const btnSpan = submitBtn.querySelector('span')!;
   const origText = btnSpan.textContent;
   submitBtn.disabled = true;
-  btnSpan.innerHTML = iconSpinner(14, '#ffffff');
+  btnSpan.innerHTML = iconSpinner(14, '#000000');
 
   try {
     const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    const isInstagramActive =
-      activeTab?.url && activeTab.url.includes('instagram.com');
+    const isInstagramActive = Boolean(activeTab?.url && activeTab.url.includes('instagram.com'));
+    const targetHashUrl = `https://www.instagram.com/#downplaygram-view=${encodeURIComponent(username)}`;
 
-    const sendToTab = async (tabId: number) => {
-      await chrome.tabs.sendMessage(tabId, {
-        action: 'OPEN_ANONYMOUS_LIGHTBOX',
-        payload: { username },
-      });
+    const sendToTab = async (tabId: number): Promise<boolean> => {
+      try {
+        await chrome.tabs.sendMessage(tabId, {
+          action: 'OPEN_ANONYMOUS_LIGHTBOX',
+          payload: { username },
+        });
+        return true;
+      } catch {
+        return false;
+      }
     };
 
     if (isInstagramActive && activeTab?.id) {
-      await sendToTab(activeTab.id);
+      const sent = await sendToTab(activeTab.id);
+      if (!sent) {
+        await chrome.tabs.update(activeTab.id, { url: targetHashUrl });
+      }
     } else {
       const igTabs = await chrome.tabs.query({ url: '*://*.instagram.com/*' });
-      const targetHashUrl = `https://www.instagram.com/#downplaygram-view=${encodeURIComponent(username)}`;
-
       if (igTabs.length > 0 && igTabs[0]?.id) {
-        await chrome.tabs.update(igTabs[0].id, { active: true });
-        // Brief delay so the tab can focus before we send the message
-        setTimeout(async () => {
-          try {
-            await chrome.tabs.sendMessage(igTabs[0]!.id!, {
-              action: 'OPEN_ANONYMOUS_LIGHTBOX',
-              payload: { username },
-            });
-          } catch { }
-        }, 350);
+        const targetTabId = igTabs[0].id;
+        await chrome.tabs.update(targetTabId, { active: true });
+        await new Promise((r) => setTimeout(r, 250));
+        const sent = await sendToTab(targetTabId);
+        if (!sent) {
+          await chrome.tabs.update(targetTabId, { url: targetHashUrl });
+        }
       } else {
         await chrome.tabs.create({ url: targetHashUrl });
       }
     }
-  } catch (err) {
-    // Restore button on unexpected error
-    btnSpan.innerHTML = origText ?? 'Lihat';
+  } catch {
+    btnSpan.textContent = origText ?? 'Lihat';
     submitBtn.disabled = false;
     return;
   }
@@ -132,7 +171,6 @@ form.addEventListener('submit', async (e) => {
   window.close();
 });
 
-// ─── Open Instagram ───────────────────────────────────────────────────────────
 openIgBtn.addEventListener('click', async () => {
   const tabs = await chrome.tabs.query({ url: '*://*.instagram.com/*' });
   if (tabs.length > 0 && tabs[0]?.id) {
